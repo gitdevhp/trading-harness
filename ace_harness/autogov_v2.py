@@ -20,7 +20,7 @@ round-1 submission whenever the critic did not accept, the ADAP-only critic
 prompt, and the RiskTuner being always on.
 """
 from ace_harness.governance import EvidenceStore, FreezeController, l1_pp, stage_lessons
-from ace_harness.harnesses import _apply_bullet_checks
+from ace_harness.harnesses import _apply_bullet_checks, _mem_fields, _realized_prices, _reflection_log
 
 
 def make_autogover_v2(universe, solver, debater, consolidator, memory, memory_path, cfg,
@@ -36,12 +36,15 @@ def make_autogover_v2(universe, solver, debater, consolidator, memory, memory_pa
     n_stocks = len(universe.anon_universe) if cfg.debater_sizing_context else None
     pending = {"staged": []}  # lessons nominated last task, awaiting realized verification
 
-    def consolidate(lessons, gov):
+    def consolidate(lessons, gov, curator_log):
         # Like DUAL: the Curator makes no LLM call for an empty lesson list, but
         # apply_delta_ops still runs (it prunes bullets the checks just discredited).
         before = {bid: b["content"] for bid, b in memory.bullets.items()}
+        lessons_in = list(lessons or [])
         ops = consolidator.consolidate(memory, lessons, memory.sections)
-        added = memory.apply_delta_ops(ops)["added_ids"]
+        result = memory.apply_delta_ops(ops)
+        curator_log.append({"lessons_in": lessons_in, "ops": ops, "result": result})
+        added = result["added_ids"]
         evidence.sync(memory)
         rewritten = [bid for bid, b in memory.bullets.items() if bid in before and b["content"] != before[bid]]
         if gated:  # evidence belongs to the graded text: a rewrite goes back to probation
@@ -59,6 +62,7 @@ def make_autogover_v2(universe, solver, debater, consolidator, memory, memory_pa
                "added_ids": [], "rewritten_ids": [], "slow_loop": False,
                "n_staged_dropped": len(staged) if mode == "frozen" else 0}  # frozen: memory stays unchanged
         consolidated = False
+        mem_log = {"curator": []}  # logging only (decisions.jsonl); never read back
 
         # --- B. slow loop: realized-outcome reflection --------------------------
         past_dates = sorted(decision_log.keys())
@@ -68,26 +72,30 @@ def make_autogover_v2(universe, solver, debater, consolidator, memory, memory_pa
             snapshot = (prev.get("meta") or {}).get("playbook_snapshot")
             decision_playbook = snapshot if gated else (snapshot or memory.format_for_prompt())
             probation = evidence.probation_ids(memory, cfg.exposure_min_net, cfg.max_probation_shown) if gated else []
+            candidates = staged if (deferred and staged) else None
             reflection = debater.post_task_reflect(
-                prev_date, current_date, prev["targets"], prev["close_prices"], universe.close_prices(current_date),
+                prev_date, current_date, prev["targets"], prev["close_prices"], _realized_prices(universe, current_date),
                 playbook_text=decision_playbook, decision_screener_text=prev.get("screener"),
-                candidate_lessons=staged if (deferred and staged) else None,
+                candidate_lessons=candidates,
                 probation_text=memory.format_bullets(probation, counts=evidence.counts_for(probation)),
                 bullet_check_cap=cfg.reflect_bullet_check_cap if gated else None,
             )
+            mem_log["reflection"] = _reflection_log(prev_date, reflection, candidate_lessons=list(candidates or []),
+                                                    probation_ids=list(probation))
             _apply_bullet_checks(memory, reflection.get("bullet_checks"))
             evidence.apply_checks(reflection.get("bullet_checks"), memory)
             checks = reflection.get("candidate_checks", []) if deferred else []
             confirmed_ids = {c["id"] for c in checks if c["verdict"] == "confirmed"}
             confirmed = [lesson for i, lesson in enumerate(staged) if f"C{i}" in confirmed_ids]
             gov.update(n_staged_graded=len(checks), n_confirmed=len(confirmed))
-            consolidate(list(reflection["lessons"]) + confirmed, gov)
+            consolidate(list(reflection["lessons"]) + confirmed, gov, mem_log["curator"])
             consolidated = bool(confirmed)  # last task's critic lessons entered memory now
             gov["slow_loop"] = True
 
             if tuner is not None:
                 deltas = tuner.propose_adjustments(risk_harness.get_params(), risk_harness.get_param_bounds(),
                                                    reflection["lessons"], reflection["realized_return_pct"])
+                mem_log["risk_tuner_deltas"] = deltas
                 risk_harness.update_params(deltas)
                 if risk_params_path:
                     risk_harness.save_params(risk_params_path)
@@ -155,7 +163,7 @@ def make_autogover_v2(universe, solver, debater, consolidator, memory, memory_pa
                 else:                                           # immediate_gsto
                     lessons = stage_lessons(reviewed, cfg, admitted)
                 if lessons is not None:
-                    consolidated = consolidate(lessons, gov) or consolidated
+                    consolidated = consolidate(lessons, gov, mem_log["curator"]) or consolidated
         if memory_on:
             memory.save(memory_path)
             if evidence_path:
@@ -184,6 +192,10 @@ def make_autogover_v2(universe, solver, debater, consolidator, memory, memory_pa
 
         meta = {"rounds": rounds_log, "playbook_snapshot": visible, "admitted": admitted,
                 "consolidated": consolidated, "memory_size": len(memory.bullets), "governance": gov}
+        if memory_on:  # memoryless presets (debater_stop) log no memory fields
+            if reviewed:
+                meta["critic_playbook"] = visible  # None: the critic was shown no memory block
+            meta.update(_mem_fields(mem_log))
         if risk_harness is not None:
             meta["pre_harness_allocations"] = final_alloc
             meta["risk_params"] = risk_harness.get_params()

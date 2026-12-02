@@ -11,6 +11,7 @@ every system, not just the new engine) versus the original version:
     existing 200d-SMA/1M-Mom/6M-Mom/1M-Vol, matching that script's
     richer build_market_snapshot().
 """
+import bisect
 import os
 import re
 import time
@@ -110,7 +111,20 @@ _LABEL_RE = re.compile(r"^ASSET_[A-Z]+$")
 
 
 class MarketUniverse:
-    def __init__(self, tickers):
+    """info_lag (default 0 = the original protocol, byte-identical): how many
+    common trading days the information used for a decision on day t lags
+    behind t. With info_lag=1 the screener, the risk harness and the
+    Reflector's realized prices read closes through the previous trading day,
+    while trades still execute at day t's close (engine_monthly), so a
+    decision never uses the close it trades at."""
+
+    def __init__(self, tickers, info_lag: int = 0):
+        info_lag = int(info_lag)
+        if info_lag < 0:
+            raise ValueError(f"info_lag must be >= 0, got {info_lag}")
+        self.info_lag = info_lag
+        self._calendar = None
+        self._calendar_key = None
         self.raw_universe = [t.upper() for t in tickers]
         self.anon_map = {t: f"ASSET_{anon_label(i)}" for i, t in enumerate(self.raw_universe)}
         if len(set(self.anon_map.values())) != len(self.anon_map) or not all(
@@ -131,6 +145,7 @@ class MarketUniverse:
                     lambda: _download_ticker(ticker, lookback_start, download_end))
             except Exception as exc:
                 failures.append(f"{ticker}: {exc}")
+        self._calendar = self._calendar_key = None  # rebuilt from the new frames on first use
         if failures:
             raise RuntimeError("Failed to load required assets:\n" + "\n".join(f"  - {f}" for f in failures))
 
@@ -158,12 +173,43 @@ class MarketUniverse:
             raise ValueError("No common trading days across the universe.")
         return days
 
+    def _info_calendar(self) -> list:
+        """Common trading days over everything in data_cache (lookback
+        included), cached. The key notices frames replaced or extended after
+        first use, since tests fill data_cache directly."""
+        key = tuple((a, id(self.data_cache.get(a)), len(self.data_cache[a].index) if a in self.data_cache else -1)
+                    for a in self.anon_universe)
+        if self._calendar is None or self._calendar_key != key:
+            self._calendar = self.common_trading_days()
+            self._calendar_key = key
+        return self._calendar
+
+    def info_date(self, current_date: str) -> str:
+        """The last date whose data a decision on current_date may use:
+        current_date itself when info_lag == 0, otherwise the info_lag-th
+        common trading day strictly before current_date."""
+        if not self.info_lag:
+            return current_date
+        day = current_date if isinstance(current_date, str) else pd.Timestamp(current_date).strftime("%Y-%m-%d")
+        calendar = self._info_calendar()
+        pos = bisect.bisect_left(calendar, day) - self.info_lag
+        if pos < 0:
+            first = calendar[0] if calendar else None
+            raise ValueError(f"info_lag={self.info_lag}: no common trading day {self.info_lag} day(s) before "
+                             f"{day} (data starts {first}); extend the lookback period.")
+        return calendar[pos]
+
+    def info_close_prices(self, current_date: str) -> dict:
+        """Closes a decision on current_date may know: close_prices(info_date)."""
+        return self.close_prices(self.info_date(current_date))
+
     def get_market_screener(self, current_date: str) -> str:
+        asof = self.info_date(current_date)
         lines = []
         for asset in self.anon_universe:
-            closes = self.data_cache[asset].loc[:current_date]["Close"]
+            closes = self.data_cache[asset].loc[:asof]["Close"]
             if closes.empty:
-                raise ValueError(f"{self.reverse_map.get(asset, asset)}: no prices available through {current_date}.")
+                raise ValueError(f"{self.reverse_map.get(asset, asset)}: no prices available through {asof}.")
             cp = float(closes.iloc[-1])
             sma20 = float(closes.tail(20).mean()) if len(closes) >= 20 else cp
             sma50 = float(closes.tail(50).mean()) if len(closes) >= 50 else cp

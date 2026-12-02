@@ -29,6 +29,15 @@ memory systems and is ON by default for backward compatibility; pass
 --no_adaptive_risk for the clean ablation in which every system shares the
 same fixed risk harness.
 
+Opt-in protocol and logging switches (defaults reproduce the 2024 campaign):
+  --info_lag 1     decisions on day t see closes through the previous trading
+                   day (screener, risk harness, Reflector, portfolio status);
+                   trades still execute at t's close. Outputs get the tag
+                   suffix _lag1 so they never overwrite lag-0 outputs.
+  --log_requests   write <stem>_requests.jsonl: one line per LLM request with
+                   hashes of the exact request and reply (ACE_REQUEST_LOG_FULL=1
+                   also stores the messages and replies).
+
 Usage (from the directory containing ace_harness/):
 
     python -m ace_harness.run_monthly --systems adap_v2 --no_adaptive_risk \
@@ -36,6 +45,7 @@ Usage (from the directory containing ace_harness/):
         --start 2024-01-01 --end 2024-12-31 --output_dir ./results
 """
 import argparse
+import contextlib
 import os
 
 from ace_harness.market import MarketUniverse
@@ -45,7 +55,7 @@ from ace_harness.agents import Solver, Debater, Consolidator, RiskTuner
 from ace_harness.risk_harness import (
     GPTInstitutionalRiskHarness, SimpleTrailingRiskHarness, SimpleMomentumHarness, ConvictionHarness,
 )
-from ace_harness import accounting, governance, harnesses
+from ace_harness import accounting, governance, harnesses, llm_client
 from ace_harness.autogov_v2 import make_autogover_v2
 from ace_harness.llm_client import reset_token_counts
 
@@ -71,21 +81,31 @@ _RISK_HARNESS_CLASSES = {
 }
 
 
-def build_universe(tickers, start, end):
-    universe = MarketUniverse(tickers)
+INFO_LAGS = (0, 1)
+
+
+def build_universe(tickers, start, end, info_lag=0):
+    universe = MarketUniverse(tickers, info_lag=info_lag)
     universe.prefetch(start, end)
     return universe
 
 
 def execute(universe, decision_fn, start, end, initial_capital, output_file, rebalance_days,
-            system, args, risk_harness=None, extra_manifest=None, label=None):
-    """Run one backtest with full accounting: decision log, manifest, tokens."""
+            system, args, risk_harness=None, extra_manifest=None, label=None, log_requests=False):
+    """Run one backtest with full accounting: decision log, manifest, tokens.
+    log_requests: truncate <stem>_requests.jsonl and log every LLM request of
+    this backtest to it (the previous request-log setting is restored after)."""
     paths = accounting.sidecar_paths(output_file)
     decision_fn = accounting.wrap_with_decision_log(decision_fn, paths["decisions"], universe, risk_harness)
+    request_log = os.path.abspath(paths["requests"]) if log_requests else llm_client.get_request_log()
+    extra = dict(extra_manifest or {})
+    extra.setdefault("info_lag", int(getattr(universe, "info_lag", 0) or 0))
+    extra.update(request_log=request_log, request_log_full=bool(request_log) and llm_client.request_log_full())
     accounting.write_json(paths["manifest"],
-                          accounting.build_manifest(output_file, system, args, universe, extra_manifest))
+                          accounting.build_manifest(output_file, system, args, universe, extra))
     reset_token_counts()
-    run_backtest(universe, decision_fn, start, end, initial_capital, output_file, rebalance_days)
+    with (llm_client.request_log(paths["requests"]) if log_requests else contextlib.nullcontext()):
+        run_backtest(universe, decision_fn, start, end, initial_capital, output_file, rebalance_days)
     tok = accounting.write_tokens_sidecar(output_file, decision_fn.per_task)["totals"]
     accounting.finalize_manifest(paths["manifest"], tokens=tok)
     print(f"[{label or system}] done -> {output_file}")
@@ -98,14 +118,21 @@ def run_system(system, tickers, start, end, output_dir, initial_capital=1_000_00
                 rebalance_days=20, max_rounds=3, use_risk_harness=True, risk_harness_type="conviction",
                 adaptive_risk=True, include_screener_tool=True, fallback_mode="equal_weight",
                 truncate_context=False, max_tokens=800, gov_overrides=None, gov_tag=None,
-                init_memory=None, debater_sizing_context=False):
+                init_memory=None, debater_sizing_context=False, info_lag=0, log_requests=False):
     run_args = dict(locals())
     if gov_overrides and system not in _V2_PRESETS:
         raise ValueError("--gov applies only to " + ", ".join(_V2_PRESETS))
     reserved = sorted(set(gov_overrides or {}) & set(_RESERVED_GOV_KEYS))
     if reserved:
         raise ValueError(f"set {reserved} with " + ", ".join(_RESERVED_GOV_KEYS[k] for k in reserved) + ", not --gov")
-    universe = build_universe(tickers, start, end)
+    if info_lag not in INFO_LAGS:
+        raise ValueError(f"info_lag must be one of {INFO_LAGS}, got {info_lag!r}")
+    # lag 0 calls build_universe exactly as before (tests replace it with a 3-argument stub)
+    universe = (build_universe(tickers, start, end, info_lag=info_lag) if info_lag
+                else build_universe(tickers, start, end))
+    if int(getattr(universe, "info_lag", 0) or 0) != info_lag:
+        raise RuntimeError(f"build_universe returned a universe with info_lag="
+                           f"{getattr(universe, 'info_lag', 0)}, expected {info_lag}")
     solver = Solver(universe, include_screener_tool=include_screener_tool, fallback_mode=fallback_mode,
                      max_tokens=max_tokens, truncate_context=truncate_context, prompt_style="monthly")
     debater = Debater()
@@ -121,6 +148,7 @@ def run_system(system, tickers, start, end, output_dir, initial_capital=1_000_00
     if use_risk_harness:
         tag += f"_{risk_harness_type}riskharness"
         tag += "_adaptive" if is_adaptive else ""
+    tag += f"_lag{info_lag}" if info_lag else ""  # lagged outputs (and playbooks) never overwrite lag-0 ones
     output_file = os.path.join(output_dir, f"{tag}_results.json")
     paths = accounting.sidecar_paths(output_file)
     memory_path = os.path.join(output_dir, f"{tag}_playbook.txt")
@@ -129,7 +157,8 @@ def run_system(system, tickers, start, end, output_dir, initial_capital=1_000_00
     risk_harness = risk_harness_cls(universe) if use_risk_harness else None
     risk_params_path = os.path.join(output_dir, f"{tag}_riskparams.json") if use_risk_harness else None
     risk_tuner = RiskTuner() if is_adaptive else None
-    extra = {"tag": tag, "risk_tuner": is_adaptive, "debater_sizing_context": debater_sizing_context}
+    extra = {"tag": tag, "risk_tuner": is_adaptive, "debater_sizing_context": debater_sizing_context,
+             "info_lag": info_lag}
 
     def memory_for_run():
         memory, info = accounting.prepare_memory(memory_path, init_from=init_memory,
@@ -199,7 +228,8 @@ def run_system(system, tickers, start, end, output_dir, initial_capital=1_000_00
         raise ValueError(f"Unknown system: {system}")
 
     return execute(universe, decision_fn, start, end, initial_capital, output_file, rebalance_days,
-                   system, run_args, risk_harness=risk_harness, extra_manifest=extra, label=tag)
+                   system, run_args, risk_harness=risk_harness, extra_manifest=extra, label=tag,
+                   log_requests=log_requests)
 
 
 def main():
@@ -246,6 +276,13 @@ def main():
                               "_evidence.json, if present), e.g. to carry 2024 memory into 2025; the source is "
                               "never modified. Without it memory starts empty and any playbook left in "
                               "--output_dir is moved aside")
+    parser.add_argument("--info_lag", type=int, choices=INFO_LAGS, default=0,
+                         help="1: decisions on day t use closes through the previous trading day (screener, risk "
+                              "harness, Reflector, portfolio status); trades still execute at t's close. Outputs "
+                              "get the tag suffix _lag1. 0 (default) is the original same-close protocol")
+    parser.add_argument("--log_requests", action="store_true",
+                         help="write <stem>_requests.jsonl with one line per LLM request (hashes of the request "
+                              "and reply; ACE_REQUEST_LOG_FULL=1 also stores messages and replies)")
     args = parser.parse_args()
 
     overrides = dict(governance.parse_override(o) for o in args.gov)
@@ -266,7 +303,8 @@ def main():
             adaptive_risk=not args.no_adaptive_risk, include_screener_tool=not args.no_screener,
             fallback_mode=args.fallback_mode, truncate_context=args.truncate_context, max_tokens=args.max_tokens,
             gov_overrides=overrides, gov_tag=args.gov_tag, init_memory=args.init_memory,
-            debater_sizing_context=args.debater_sizing_context,
+            debater_sizing_context=args.debater_sizing_context, info_lag=args.info_lag,
+            log_requests=args.log_requests,
         )
 
 
