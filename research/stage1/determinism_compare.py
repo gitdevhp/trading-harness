@@ -1,6 +1,9 @@
 """Compare two LLM request logs call by call (Stage 1 determinism pilot).
 
     python3 -m research.stage1.determinism_compare A B [--label TEXT] [--out FILE.md] [--append]
+    python3 -m research.stage1.determinism_compare pilot-summary FILE.md
+    python3 -m research.stage1.determinism_compare derive-snapshot --src DIR --dst DIR
+        --tickers T1 T2 ... --start 2024-01-01 --end 2024-06-30
 
 A and B are request logs written by ace_harness.llm_client (run_monthly
 --log_requests writes <stem>_requests.jsonl), or cell directories holding
@@ -38,13 +41,19 @@ date whose executed weights differ is reported, with both final NAVs.
 (FILE with .json). --append adds a section to an existing report instead of
 replacing it.
 
-derive_snapshot() (used by run_stage1.sh) builds the price snapshot for a
-shorter backtest window from the campaign snapshot without downloading.
+pilot-summary appends the prefix-caching pilot verdict (pilot_summary(): the
+rule is in its docstring) to a report built from the pairs "A1 vs A2" (on),
+"A3 vs A4" (off), "A1 vs A3" and "B1 vs B3" (run_stage1.sh JOB=determinism).
+
+derive-snapshot (derive_snapshot(), used by run_stage1.sh) builds the price
+files of a shorter backtest window from the full-year snapshot without
+downloading: the same frames, cut at the shorter window's download end.
 """
 import argparse
 import glob
 import json
 import os
+import sys
 
 _REQ_SUFFIX = "_requests.jsonl"
 
@@ -113,7 +122,7 @@ def call_dates(log_path, n_calls):
 def _decisions_summary(log_path):
     dec = _sidecar(log_path, "_decisions.jsonl")
     res = _sidecar(log_path, "_results.json")
-    out = {"decisions": None, "final_nav": None}
+    out = {"decisions": None, "final_nav": None, "daily_nav": None}
     if dec:
         out["decisions"] = [(r.get("date"), r.get("executed")) for r in _read_jsonl(dec)]
     if res:
@@ -121,6 +130,7 @@ def _decisions_summary(log_path):
             daily = json.load(f)
         if isinstance(daily, list) and daily:
             out["final_nav"] = float(daily[-1]["portfolio_value"])
+            out["daily_nav"] = [(r.get("date"), r.get("portfolio_value")) for r in daily]
     return out
 
 
@@ -212,10 +222,13 @@ def verdict(result):
 
 def compare_decisions(path_a, path_b):
     """First decision date with different executed weights (exact equality),
-    and both final NAVs, when decisions.jsonl / results.json sit next to the logs."""
+    both final NAVs and whether the daily NAV is identical on every day, when
+    decisions.jsonl / results.json sit next to the logs (None when missing)."""
     sa, sb = _decisions_summary(path_a), _decisions_summary(path_b)
     out = {"final_nav_a": sa["final_nav"], "final_nav_b": sb["final_nav"], "first_executed_difference": None,
-           "n_decisions_a": None, "n_decisions_b": None, "n_executed_identical": None}
+           "n_decisions_a": None, "n_decisions_b": None, "n_executed_identical": None,
+           "nav_identical": (sa["daily_nav"] == sb["daily_nav"])
+           if sa["daily_nav"] is not None and sb["daily_nav"] is not None else None}
     if sa["decisions"] is None or sb["decisions"] is None:
         return out
     da, db = sa["decisions"], sb["decisions"]
@@ -277,6 +290,9 @@ def to_markdown(result):
         lines.append(f"| first decision with different executed weights | {d['first_executed_difference'] or 'none'} |")
     if d.get("final_nav_a") is not None and d.get("final_nav_b") is not None:
         lines.append(f"| final NAV A / B | {d['final_nav_a']:,.2f} / {d['final_nav_b']:,.2f} |")
+    if d.get("nav_identical") is not None:
+        lines.append(f"| daily NAV identical on every day | {'yes' if d['nav_identical'] else 'no'} |")
+    lines.append(f"| bit-identical (hashes, executed weights, daily NAV) | {'yes' if bit_identical(result) else 'no'} |")
     return "\n".join(lines) + "\n"
 
 
@@ -336,8 +352,124 @@ def derive_snapshot(src_dir, dst_dir, tickers, start, end, source="ace", full_st
     return out
 
 
+# ---------------------------------------------------------------------------
+# Pilot summary (run_stage1.sh JOB=determinism)
+# ---------------------------------------------------------------------------
+
+PILOT_NOTE = ("The same-history pairs are HARNESS+DEBATER (intra) cells, as the Stage 1 job specifies; "
+              "research/step0/gates.md (stage1_pilot) names the same BASE cell twice, so the gate is read here "
+              "on intra cells, which send Solver and critic requests.")
+# Pair labels run_stage1.sh uses; the summary looks results up by these prefixes.
+PILOT_ON, PILOT_OFF, PILOT_ON_OFF, PILOT_MEMORY = "A1 vs A2", "A3 vs A4", "A1 vs A3", "B1 vs B3"
+
+
+def bit_identical(result):
+    """research/step0/gates.md (stage1_pilot): identical request and reply
+    hashes for every call (verdict IDENTICAL), identical executed weights in
+    every decision, and identical daily NAV. Missing sidecars count as not
+    shown identical."""
+    d = result.get("decisions") or {}
+    return (result.get("verdict_code") == "identical" and d.get("n_decisions_a") is not None
+            and d.get("n_executed_identical") == d.get("n_decisions_a") == d.get("n_decisions_b")
+            and d.get("nav_identical") is True)
+
+
+def pilot_summary(results):
+    """(code, lines) for the prefix-caching pilot, from the per-pair results.
+
+    Rule (fixed before any pilot log exists; plan section 3, Step 0.3, and
+    research/step0/gates.md, stage1_pilot):
+      * the pilot passes under a setting when its same-history pair is
+        bit-identical (bit_identical: request and reply hashes, executed
+        weights, daily NAV): A1 vs A2 for prefix caching on, A3 vs A4 for off;
+      * off passes, on does not: serve new runs with prefix caching off;
+      * both pass: same-history reruns reproduce under both settings;
+      * off does not pass: the bit-identical pilot fails; per Step 0.3 add a
+        duplicate BASE cell to every study and report its gap as the noise floor.
+    A1 vs A3 says whether the setting changes the replies at all on this
+    request sequence (B1 vs B3 the same for the memory cell); neither changes
+    the rule."""
+    def find(prefix):
+        hits = [r for r in results if str(r.get("label") or "").startswith(prefix)]
+        return hits[-1] if hits else None
+
+    on, off, on_off, mem = find(PILOT_ON), find(PILOT_OFF), find(PILOT_ON_OFF), find(PILOT_MEMORY)
+    lines = []
+    for name, r in (("prefix caching on, same history (A1 vs A2)", on),
+                    ("prefix caching off, same history (A3 vs A4)", off),
+                    ("on vs off, intra cell (A1 vs A3)", on_off),
+                    ("on vs off, memory cell (B1 vs B3)", mem)):
+        lines.append(f"- {name}: {r['verdict'] if r else 'not run'}"
+                     + (f" (bit-identical: {'yes' if bit_identical(r) else 'no'})" if r else ""))
+    if on is None or off is None:
+        return "incomplete", ["Pilot INCOMPLETE: A1 vs A2 and A3 vs A4 are both needed."] + lines
+    on_ok, off_ok = bit_identical(on), bit_identical(off)
+    if off_ok and not on_ok:
+        code, head = "off_only", ("Pilot PASSES with prefix caching OFF only: identical request histories reproduce "
+                                  "bit for bit with caching off and not with caching on. Rule: serve new runs with "
+                                  "prefix caching off.")
+    elif off_ok and on_ok:
+        code, head = "both", ("Pilot PASSES under both settings: identical request histories reproduce bit for bit "
+                              "with prefix caching on and off.")
+    else:
+        code, head = "fails", ("Pilot FAILS: with prefix caching off, identical request histories do not reproduce "
+                               "bit for bit. Rule (Step 0.3): add a duplicate BASE cell to every study and report "
+                               "its gap as the noise floor.")
+    return code, [head] + lines
+
+
+def write_pilot_summary(report_md):
+    """Append the pilot summary to report_md, reading the pair results from
+    its JSON twin; also writes <report>_summary.json."""
+    json_path = os.path.splitext(report_md)[0] + ".json"
+    with open(json_path) as f:
+        results = json.load(f)
+    code, lines = pilot_summary(results)
+    with open(report_md, "a") as f:
+        f.write("## Pilot summary\n\nThe rule is in research/stage1/determinism_compare.py (pilot_summary). "
+                + PILOT_NOTE + "\n\n" + "\n".join(lines) + "\n")
+    with open(os.path.splitext(report_md)[0] + "_summary.json", "w") as f:
+        json.dump({"code": code, "lines": lines, "note": PILOT_NOTE}, f, indent=2)
+    return code, lines
+
+
+def _main_derive(argv):
+    p = argparse.ArgumentParser(prog="determinism_compare derive-snapshot",
+                                description="Write the price files of a shorter window, cut from a full "
+                                            "snapshot (never downloads).")
+    p.add_argument("--src", required=True, help="snapshot holding the full-window files")
+    p.add_argument("--dst", required=True, help="directory to write the shorter window's files to")
+    p.add_argument("--tickers", nargs="+", required=True)
+    p.add_argument("--start", required=True)
+    p.add_argument("--end", required=True)
+    p.add_argument("--full_start", default="2024-01-01")
+    p.add_argument("--full_end", default="2024-12-31")
+    p.add_argument("--source", default="ace")
+    args = p.parse_args(argv)
+    out = derive_snapshot(args.src, args.dst, args.tickers, args.start, args.end, source=args.source,
+                          full_start=args.full_start, full_end=args.full_end)
+    print(f"[derive-snapshot] {len(out)} files for {args.start}..{args.end} in {args.dst}")
+    return out
+
+
+def _main_summary(argv):
+    p = argparse.ArgumentParser(prog="determinism_compare pilot-summary",
+                                description="Append the prefix-caching pilot summary to a report.")
+    p.add_argument("report", help="report.md written by the pair comparisons (its .json twin is read)")
+    args = p.parse_args(argv)
+    code, lines = write_pilot_summary(args.report)
+    print(f"[pilot-summary] {lines[0]}")
+    return code
+
+
 def main(argv=None):
-    p = argparse.ArgumentParser(description="Compare two LLM request logs call by call.")
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if argv and argv[0] == "derive-snapshot":
+        return _main_derive(argv[1:])
+    if argv and argv[0] == "pilot-summary":
+        return _main_summary(argv[1:])
+    p = argparse.ArgumentParser(description="Compare two LLM request logs call by call. Subcommands: "
+                                            "derive-snapshot, pilot-summary (see --help of each).")
     p.add_argument("a", help="request log (*_requests.jsonl) or a cell directory holding one")
     p.add_argument("b", help="request log (*_requests.jsonl) or a cell directory holding one")
     p.add_argument("--label", default=None, help="section title, e.g. 'A1 vs A2 (prefix caching on)'")

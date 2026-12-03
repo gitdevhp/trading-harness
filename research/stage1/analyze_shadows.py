@@ -12,7 +12,8 @@ Decision sets:
   * memory decisions: the real snapshot holds at least one bullet (decision 2 on);
   * first decision: the real snapshot is the empty-memory line, so the placebo
     is the same line, content is 0 by construction and presence = total =
-    r(empty-memory line) - r(none).
+    r(empty-memory line) - r(none). This is every cell's first decision; a later
+    decision whose memory was emptied would also land here and is counted.
 Inference: mean, CR1 standard error and the restricted wild cluster bootstrap
 p value and 95% CI (research.common.stats.wild_cluster_bootstrap_mean, Webb
 weights, B and seed from the command line), clusters = decision month, pooled
@@ -85,7 +86,7 @@ def effects(decisions):
         real = v["real"]
         placebo = v["placebo"].get("placebo") or {}
         out.append({"run": run, "universe": uni, "date": date, "month": date[:7],
-                    "first": not real.get("n_bullets"),
+                    "first": not real.get("n_bullets"), "task_idx": real.get("task_idx"),
                     "presence": r["placebo"] - r["none"], "content": r["real"] - r["placebo"],
                     "total": r["real"] - r["none"], "r_none": r["none"], "r_real": r["real"],
                     "r_placebo": r["placebo"], "length_ok": bool(placebo.get("length_ok")),
@@ -186,6 +187,7 @@ def analyse(shadow_dir, B=B_DEFAULT, seed=SEED_DEFAULT):
         "first_decision": {"total": summarize([e["total"] for e in first], [e["universe"] for e in first], B, seed,
                                               "universe"),
                            "content_max_abs": max((abs(e["content"]) for e in first), default=None),
+                           "n_not_first_task": sum(1 for e in first if e.get("task_idx") not in (0, None)),
                            "note": "content is 0 by construction (the placebo is the same empty-memory line); "
                                    "clusters are universes because every first decision is in the same month"},
         "sensitivity": {"length_ok": split([e for e in mem if e["length_ok"]], B, seed),
@@ -243,7 +245,8 @@ def to_markdown(res):
     fd = res["first_decision"]
     s = fd["total"]
     lines += ["", "## First decision (the empty-memory line vs no memory block)", "",
-              f"{fd['note']}.", "",
+              f"{fd['note']}. Decisions in this set that are not a cell's first decision (memory emptied "
+              f"later): {fd['n_not_first_task']}.", "",
               "| effect | n | positive / negative | clusters | mean | sd | se | p (two-sided, WCR) | 95% CI | note |",
               "|---|---|---|---|---|---|---|---|---|---|",
               f"| total = presence | {s['n']} | {s['n_positive']} / {s['n_negative']} | "
