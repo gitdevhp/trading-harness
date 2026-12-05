@@ -58,9 +58,22 @@ git checkout claude/adoring-thompson-rqygpz
 git pull --ff-only origin claude/adoring-thompson-rqygpz
 git log -1 --format='%H %cI'                              # the commit you will run
 git log -1 --format='%H %cI' -- research/step0/gates.md   # when the Step 0 rules were registered
-git tag -l study2-prereg                                  # prints study2-prereg once Study 2 is registered
 mkdir -p log
 ```
+
+Register Study 2 now, while nothing is running (once; the tag's date is the
+registration time, and no Study 2 call may happen before it). The registered
+text is `research/study2/PREREG.md` at commit
+`55999b39bc4d761c3570dfac9b315003e7b9db42`. A tag changes no file in the
+checkout:
+
+```
+git tag -a study2-prereg -m "Study 2 registration: research/study2/PREREG.md at this commit is the registered text" 55999b39bc4d761c3570dfac9b315003e7b9db42
+git push origin study2-prereg     # if this fails, the local tag is enough for the job; say so when you send reports back
+git tag -l study2-prereg          # must print study2-prereg
+```
+
+Skip these lines if `git tag -l study2-prereg` already prints the tag.
 
 Optional check of the cluster venv (about 2 minutes, CPU, no GPU or network):
 
