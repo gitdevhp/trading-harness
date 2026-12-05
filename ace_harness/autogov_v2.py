@@ -20,7 +20,7 @@ round-1 submission whenever the critic did not accept, the ADAP-only critic
 prompt, and the RiskTuner being always on.
 """
 from ace_harness.governance import EvidenceStore, FreezeController, l1_pp, stage_lessons
-from ace_harness.harnesses import _apply_bullet_checks, _mem_fields, _realized_prices, _reflection_log
+from ace_harness.harnesses import _apply_bullet_checks, _info_date, _mem_fields, _realized_prices, _reflection_log
 
 
 def make_autogover_v2(universe, solver, debater, consolidator, memory, memory_path, cfg,
@@ -43,7 +43,7 @@ def make_autogover_v2(universe, solver, debater, consolidator, memory, memory_pa
         lessons_in = list(lessons or [])
         ops = consolidator.consolidate(memory, lessons, memory.sections)
         result = memory.apply_delta_ops(ops)
-        curator_log.append({"lessons_in": lessons_in, "ops": ops, "result": result})
+        curator_log.append({"lessons_in": lessons_in, "llm_call": bool(lessons_in), "ops": ops, "result": result})
         added = result["added_ids"]
         evidence.sync(memory)
         rewritten = [bid for bid, b in memory.bullets.items() if bid in before and b["content"] != before[bid]]
@@ -73,14 +73,16 @@ def make_autogover_v2(universe, solver, debater, consolidator, memory, memory_pa
             decision_playbook = snapshot if gated else (snapshot or memory.format_for_prompt())
             probation = evidence.probation_ids(memory, cfg.exposure_min_net, cfg.max_probation_shown) if gated else []
             candidates = staged if (deferred and staged) else None
+            realized_through = _info_date(universe, current_date)
             reflection = debater.post_task_reflect(
-                prev_date, current_date, prev["targets"], prev["close_prices"], _realized_prices(universe, current_date),
+                prev_date, realized_through, prev["targets"], prev["close_prices"], _realized_prices(universe, current_date),
                 playbook_text=decision_playbook, decision_screener_text=prev.get("screener"),
                 candidate_lessons=candidates,
                 probation_text=memory.format_bullets(probation, counts=evidence.counts_for(probation)),
                 bullet_check_cap=cfg.reflect_bullet_check_cap if gated else None,
             )
-            mem_log["reflection"] = _reflection_log(prev_date, reflection, candidate_lessons=list(candidates or []),
+            mem_log["reflection"] = _reflection_log(prev_date, reflection, realized_through,
+                                                    candidate_lessons=list(candidates or []),
                                                     probation_ids=list(probation))
             _apply_bullet_checks(memory, reflection.get("bullet_checks"))
             evidence.apply_checks(reflection.get("bullet_checks"), memory)

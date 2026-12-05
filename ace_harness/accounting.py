@@ -228,9 +228,12 @@ def wrap_with_decision_log(decision_fn, log_path, universe, risk_harness=None):
 
     Memory systems also log what memory did (keys in _MEMORY_LOG_KEYS, when
     the decision function provides them): the playbook text the Solver and the
-    critic saw, the Reflector's output, every Curator call (lessons in, raw
-    ops, apply_delta_ops result) and the RiskTuner's deltas. Reviewed rounds
-    carry the full lesson list and the untruncated feedback.
+    critic saw, the Reflector's output (with of_date and realized_through,
+    the date whose closes priced the realized returns), every Curator call
+    (lessons in, llm_call, raw ops, apply_delta_ops result; llm_call is False
+    for an empty lesson list, which sends no request) and the RiskTuner's
+    deltas. Reviewed rounds carry the full lesson list and the untruncated
+    feedback. dual_session rounds also carry the per-round "playbook".
 
     With universe.info_lag > 0, portfolio_value / pre_weights stay at the
     execution close; info_date, info_portfolio_value and info_pre_weights
@@ -256,6 +259,8 @@ def wrap_with_decision_log(decision_fn, log_path, universe, risk_harness=None):
             alloc = rd.get("allocations")
             review = rd.get("review") or {}
             entry = {"round": rd.get("round"), "allocations": alloc, "reviewed": bool(review)}
+            if "playbook" in rd:  # dual_session: the playbook differs per round
+                entry["playbook"] = rd["playbook"]
             if review:
                 for key in ("verdict", "direction", "should_refine", "should_store", "parse_ok"):
                     entry[key] = review.get(key)

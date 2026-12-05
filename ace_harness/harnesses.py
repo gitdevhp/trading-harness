@@ -43,23 +43,38 @@ from ace_harness.memory import ExperienceMemory
 # Memory logging (meta keys copied into decisions.jsonl by accounting.wrap_with_decision_log):
 #   playbook_snapshot  the exact text the Solver saw (also read back by next month's Reflector)
 #   critic_playbook    the playbook_text given to the critic, when a critic reviewed this task
-#   reflection         the Reflector's output when the slow loop ran this task
-#   curator            one entry per consolidate call: lessons in, raw ops, apply_delta_ops result
+#   reflection         the Reflector's output when the slow loop ran this task, with of_date (the
+#                      graded decision) and realized_through (the date whose closes priced the
+#                      realized returns: the info date, i.e. the decision date at lag 0)
+#   curator            one entry per consolidate call: lessons in, llm_call (False for an empty
+#                      lesson list, which sends no Curator request), raw ops, apply_delta_ops result
 #   risk_tuner_deltas  the RiskTuner's proposed deltas, when it ran
 # None of these is ever read back by a decision, except playbook_snapshot as before.
 _REFLECTION_KEYS = ("lessons", "bullet_checks", "candidate_checks", "parse_ok", "realized_return_pct")
 
 
+def _info_date(universe, current_date):
+    """Last date a decision on current_date may read (MarketUniverse.info_date):
+    current_date itself at the default lag 0, or for universe-like objects
+    without an info_date."""
+    info_date = getattr(universe, "info_date", None)
+    return info_date(current_date) if callable(info_date) else current_date
+
+
 def _realized_prices(universe, current_date):
     """Closes a decision on current_date may use as 'realized' prices: the
     info date's closes (MarketUniverse.info_lag), i.e. current_date's closes
-    at the default lag 0."""
+    at the default lag 0. They are the closes of _info_date(universe,
+    current_date), which is the date the Reflector is told the returns run to."""
     info_close_prices = getattr(universe, "info_close_prices", None)
     return info_close_prices(current_date) if callable(info_close_prices) else universe.close_prices(current_date)
 
 
-def _reflection_log(of_date, reflection, **extra):
-    out = {"of_date": of_date, **{k: reflection.get(k) for k in _REFLECTION_KEYS}}
+def _reflection_log(of_date, reflection, realized_through, **extra):
+    """realized_through: the date whose closes priced the realized returns
+    (the info date of the task that ran the reflection)."""
+    out = {"of_date": of_date, "realized_through": realized_through,
+           **{k: reflection.get(k) for k in _REFLECTION_KEYS}}
     if "excess_return_pp" in reflection:
         out["excess_return_pp"] = reflection["excess_return_pp"]
     out.update(extra)
@@ -73,11 +88,13 @@ def _mem_fields(mem_log):
 
 def _curate(consolidator, memory, lessons, curator_log, **apply_kwargs):
     """consolidator.consolidate + memory.apply_delta_ops exactly as the
-    callers always ran them, with the call recorded in curator_log."""
+    callers always ran them, with the call recorded in curator_log.
+    llm_call mirrors Consolidator.consolidate, which sends no request for an
+    empty lesson list (apply_delta_ops still runs and may prune)."""
     lessons_in = list(lessons or [])
     ops = consolidator.consolidate(memory, lessons, memory.sections)
     result = memory.apply_delta_ops(ops, **apply_kwargs)
-    curator_log.append({"lessons_in": lessons_in, "ops": ops, "result": result})
+    curator_log.append({"lessons_in": lessons_in, "llm_call": bool(lessons_in), "ops": ops, "result": result})
     return result
 
 
@@ -155,12 +172,13 @@ def make_inter_task(universe, solver, debater, consolidator, memory, memory_path
             # Use the playbook snapshot the Solver actually saw at decision time,
             # so bullet grading in post_task_reflect references the correct bullets.
             decision_playbook = (prev.get("meta") or {}).get("playbook_snapshot") or memory.format_for_prompt()
+            realized_through = _info_date(universe, current_date)
             realized_prices = _realized_prices(universe, current_date)
             reflection = debater.post_task_reflect(
-                prev_date, current_date, prev["targets"], prev["close_prices"], realized_prices,
+                prev_date, realized_through, prev["targets"], prev["close_prices"], realized_prices,
                 playbook_text=decision_playbook, decision_screener_text=prev.get("screener"),
             )
-            mem_log["reflection"] = _reflection_log(prev_date, reflection)
+            mem_log["reflection"] = _reflection_log(prev_date, reflection, realized_through)
             _apply_bullet_checks(memory, reflection.get("bullet_checks"))
             _curate(consolidator, memory, reflection["lessons"], mem_log["curator"])
             memory.save(memory_path)
@@ -208,12 +226,13 @@ def make_dual_timescale(universe, solver, debater, consolidator, memory, memory_
             prev_date = past_dates[-1]
             prev = decision_log[prev_date]
             decision_playbook = (prev.get("meta") or {}).get("playbook_snapshot") or memory.format_for_prompt()
+            realized_through = _info_date(universe, current_date)
             realized_prices = _realized_prices(universe, current_date)
             reflection = debater.post_task_reflect(
-                prev_date, current_date, prev["targets"], prev["close_prices"], realized_prices,
+                prev_date, realized_through, prev["targets"], prev["close_prices"], realized_prices,
                 playbook_text=decision_playbook, decision_screener_text=prev.get("screener"),
             )
-            mem_log["reflection"] = _reflection_log(prev_date, reflection)
+            mem_log["reflection"] = _reflection_log(prev_date, reflection, realized_through)
             _apply_bullet_checks(memory, reflection.get("bullet_checks"))
             _curate(consolidator, memory, reflection["lessons"], mem_log["curator"])
 
@@ -280,9 +299,14 @@ def make_dual_session(universe, solver, debater, consolidator, max_rounds: int =
 
     risk_harness is optional and applied statically (no adaptive tuning —
     there's no persistent memory here to drive it with).
+
+    Logging: the playbook changes from round to round, so there is no single
+    playbook_snapshot; each round carries the "playbook" its Solver and critic
+    saw, and "curator" holds one entry per round's consolidate call.
     """
     def decision_fn(current_date, portfolio_state, decision_log, rebalance_days):
         session_memory = ExperienceMemory()  # fresh every task; discarded when this call returns
+        curator_log = []  # logging only (decisions.jsonl); never read back
 
         screener = universe.get_market_screener(current_date)
         status_text = (f"Portfolio Value: ${portfolio_state['portfolio_value']:,.2f} | "
@@ -298,17 +322,17 @@ def make_dual_session(universe, solver, debater, consolidator, max_rounds: int =
                                               direction=direction)
             review = debater.intra_task_review(current_date, screener, status_text, raw_alloc,
                                                 playbook_text=playbook_text, round_num=r)
-            rounds_log.append({"round": r, "allocations": raw_alloc, "review": review})
+            rounds_log.append({"round": r, "allocations": raw_alloc, "review": review, "playbook": playbook_text})
 
-            ops = consolidator.consolidate(session_memory, review.get("lessons", []), session_memory.sections)
-            session_memory.apply_delta_ops(ops)
+            _curate(consolidator, session_memory, review.get("lessons", []), curator_log)
 
             if review["verdict"] == "accept":
                 break
             feedback = review["feedback"]
             direction = review.get("direction")
 
-        meta = {"rounds": rounds_log, "session_bullets_at_end": len(session_memory.bullets)}
+        meta = {"rounds": rounds_log, "session_bullets_at_end": len(session_memory.bullets),
+                **_mem_fields({"curator": curator_log})}
         if risk_harness is not None:
             final_alloc = risk_harness.apply(raw_alloc, current_date, portfolio_state["portfolio_value"])
             meta["pre_harness_allocations"] = raw_alloc
@@ -366,12 +390,13 @@ def make_dual_permanent(universe, solver, debater, consolidator, memory, memory_
             prev_date = past_dates[-1]
             prev = decision_log[prev_date]
             decision_playbook = (prev.get("meta") or {}).get("playbook_snapshot") or memory.format_for_prompt()
+            realized_through = _info_date(universe, current_date)
             realized_prices = _realized_prices(universe, current_date)
             reflection = debater.post_task_reflect(
-                prev_date, current_date, prev["targets"], prev["close_prices"], realized_prices,
+                prev_date, realized_through, prev["targets"], prev["close_prices"], realized_prices,
                 playbook_text=decision_playbook, decision_screener_text=prev.get("screener"),
             )
-            mem_log["reflection"] = _reflection_log(prev_date, reflection)
+            mem_log["reflection"] = _reflection_log(prev_date, reflection, realized_through)
             _apply_bullet_checks(memory, reflection.get("bullet_checks"))
             _curate(consolidator, memory, reflection["lessons"], mem_log["curator"])
             # Save after slow-loop ops so reflection updates survive a fast-loop crash.
@@ -554,12 +579,13 @@ def make_dual_permanent_adamo(universe, solver, debater, consolidator, memory, m
             prev_date = past_dates[-1]
             prev = decision_log[prev_date]
             decision_playbook = (prev.get("meta") or {}).get("playbook_snapshot") or memory.format_for_prompt()
+            realized_through = _info_date(universe, current_date)
             realized_prices = _realized_prices(universe, current_date)
             reflection = debater.post_task_reflect(
-                prev_date, current_date, prev["targets"], prev["close_prices"], realized_prices,
+                prev_date, realized_through, prev["targets"], prev["close_prices"], realized_prices,
                 playbook_text=decision_playbook, decision_screener_text=prev.get("screener"),
             )
-            mem_log["reflection"] = _reflection_log(prev_date, reflection)
+            mem_log["reflection"] = _reflection_log(prev_date, reflection, realized_through)
             _apply_bullet_checks(memory, reflection.get("bullet_checks"))
             _curate(consolidator, memory, reflection["lessons"], mem_log["curator"])
             memory.save(memory_path)
@@ -671,12 +697,13 @@ def make_autogover(universe, solver, debater, consolidator, memory, memory_path,
             prev_date = past_dates[-1]
             prev = decision_log[prev_date]
             decision_playbook = (prev.get("meta") or {}).get("playbook_snapshot") or memory.format_for_prompt()
+            realized_through = _info_date(universe, current_date)
             realized_prices = _realized_prices(universe, current_date)
             reflection = debater.post_task_reflect(
-                prev_date, current_date, prev["targets"], prev["close_prices"], realized_prices,
+                prev_date, realized_through, prev["targets"], prev["close_prices"], realized_prices,
                 playbook_text=decision_playbook, decision_screener_text=prev.get("screener"),
             )
-            mem_log["reflection"] = _reflection_log(prev_date, reflection)
+            mem_log["reflection"] = _reflection_log(prev_date, reflection, realized_through)
             _apply_bullet_checks(memory, reflection.get("bullet_checks"))
             # Gate slow-loop consolidation on frozen (Algorithm 2: "leave M unchanged"
             # when frozen). track_saturation=False keeps slow-loop calls out of

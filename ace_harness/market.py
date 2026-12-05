@@ -187,10 +187,18 @@ class MarketUniverse:
     def info_date(self, current_date: str) -> str:
         """The last date whose data a decision on current_date may use:
         current_date itself when info_lag == 0, otherwise the info_lag-th
-        common trading day strictly before current_date."""
+        common trading day strictly before current_date.
+
+        At info_lag > 0 the date is always parsed and reduced to its calendar
+        day first: the calendar holds 'YYYY-MM-DD' strings, and an unparsed
+        '2024-06-03 00:00:00' would sort after '2024-06-03' and map to the
+        decision day itself (look-ahead)."""
         if not self.info_lag:
             return current_date
-        day = current_date if isinstance(current_date, str) else pd.Timestamp(current_date).strftime("%Y-%m-%d")
+        try:
+            day = pd.Timestamp(current_date).strftime("%Y-%m-%d")
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"info_date: cannot parse date {current_date!r}") from exc
         calendar = self._info_calendar()
         pos = bisect.bisect_left(calendar, day) - self.info_lag
         if pos < 0:

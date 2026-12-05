@@ -91,6 +91,16 @@ def test_info_date_semantics():
     assert u1.info_date("2024-06-01") == "2024-05-31", "a non-trading day maps to the last trading day before it"
     assert u1.info_date("2024-01-02") == "2024-01-01", "the lookback period is part of the calendar"
     assert u1.info_close_prices("2024-06-03") == u1.close_prices("2024-05-31")
+    # any spelling of the decision day gives the same info date (an unparsed '2024-06-03 00:00:00'
+    # would sort after '2024-06-03' in the string calendar and return the decision day itself)
+    for form in ("2024-06-03 00:00:00", "2024-06-03T00:00:00", "20240603", "2024-6-3", "2024-06-03 15:30",
+                 pd.Timestamp("2024-06-03"), np.datetime64("2024-06-03")):
+        assert u1.info_date(form) == "2024-05-31", repr(form)
+    try:
+        u1.info_date("not a date")
+        raise AssertionError("an unparseable date must be refused")
+    except ValueError as exc:
+        assert "cannot parse" in str(exc)
     for bad in ("2023-01-02", "2022-12-01"):
         try:
             u1.info_date(bad)
@@ -267,15 +277,20 @@ class _RealChat:
 
 
 class _PromptSpy(gu.HashChat):
-    """HashChat that also keeps every Solver system prompt."""
+    """HashChat (same replies) that also keeps every Solver system prompt and
+    every Reflector (system, user) pair."""
 
     def __init__(self, assets, **kw):
         super().__init__(assets, **kw)
         self.solver_systems = []
+        self.reflector_msgs = []
 
     def __call__(self, model, messages, temperature=0.0, max_tokens=700, stop=None):
-        if gu.role_of(messages[0]["content"]) == "solver":
+        role = gu.role_of(messages[0]["content"])
+        if role == "solver":
             self.solver_systems.append(messages[0]["content"])
+        elif role == "reflector":
+            self.reflector_msgs.append((messages[0]["content"], messages[-1]["content"]))
         return super().__call__(model, messages, temperature=temperature, max_tokens=max_tokens, stop=stop)
 
 
@@ -334,14 +349,15 @@ def test_lag1_end_to_end():
     tickers = ["AAA", "BBB", "CCC", "DDD", "EEE"]
     with tempfile.TemporaryDirectory() as tmp, _CampaignCache(os.path.join(tmp, "price_cache"), tickers) as base:
         assets = base.anon_universe
-        stub = gu.HashChat(assets)
-        with _RealChat(stub):
-            outs = {}
-            for system in ("baseline", "memory_only", "intra", "adap_v2"):
-                out_dir = os.path.join(tmp, system)
-                os.makedirs(out_dir)
+        outs, spies = {}, {}
+        for system in ("baseline", "memory_only", "intra", "adap_v2"):
+            out_dir = os.path.join(tmp, system)
+            os.makedirs(out_dir)
+            spies[system] = _PromptSpy(assets)
+            with _RealChat(spies[system]):
                 outs[system] = run_monthly.run_system(system, tickers, "2024-01-01", "2024-12-31", out_dir,
                                                       info_lag=1, log_requests=True)
+        with _RealChat(gu.HashChat(assets)):
             lag0 = run_monthly.run_system("baseline", tickers, "2024-01-01", "2024-12-31",
                                           os.path.join(tmp, "baseline"))
         calendar = base.common_trading_days()
@@ -370,12 +386,22 @@ def test_lag1_end_to_end():
                     want = {a: round((info[a] - p) / p * 100.0, 2) for a, p in prev["close_prices"].items()}
                     assert rec["reflection"]["realized_return_pct"] == want, "Reflector must see info-date closes"
                     assert rec["reflection"]["of_date"] == prev["date"]
+            reflected = [(prev, rec) for prev, rec in zip(recs, recs[1:]) if "reflection" in rec]
+            assert len(reflected) == len(spies[system].reflector_msgs), system
+            assert (len(reflected) > 0) == (system in ("memory_only", "adap_v2")), system
+            for (prev, rec), (sys_prompt, user) in zip(reflected, spies[system].reflector_msgs):
+                # the prompt states the window the realized returns were priced on: up to the info date
+                assert rec["reflection"]["realized_through"] == rec["info_date"] != rec["date"], system
+                assert f"made on {prev['date']} to realized per-asset returns through {rec['info_date']}." \
+                    in sys_prompt, (system, rec["date"])
+                assert f"Realized per-asset returns to {rec['info_date']} (%)" in user, (system, rec["date"])
+                assert f"through {rec['date']}" not in sys_prompt and f"to {rec['date']}" not in user
         assert os.path.basename(lag0) == "monthly_baseline_convictionriskharness_results.json"
         assert os.path.exists(outs["baseline"]) and os.path.exists(lag0), "lag-1 and lag-0 outputs coexist"
         assert json.load(open(accounting.sidecar_paths(lag0)["manifest"]))["info_lag"] == 0
         assert json.load(open(lag0)) != json.load(open(outs["baseline"])), "the lag must change what is decided"
     print("[run_monthly] --info_lag 1 end-to-end for baseline/memory_only/intra/adap_v2: _lag1 tag, manifest, "
-          "lagged reflection, NAV at execution closes, request log")
+          "lagged reflection (prompt window ends at the info date), NAV at execution closes, request log")
 
 
 # --- 3. request log -------------------------------------------------------------------------------
@@ -389,14 +415,28 @@ def _short_intra(universe_factory):
 
 
 def test_request_log():
+    """Runs with the request log off and ACE_REQUEST_LOG_FULL unset, whatever the calling shell or job
+    exported, and restores both afterwards. The env default itself is checked in a subprocess below."""
     import ace_harness.llm_client as llm
+    saved_log = dict(llm._request_log)
+    saved_full = os.environ.pop("ACE_REQUEST_LOG_FULL", None)
+    llm.set_request_log(None)
+    try:
+        _request_log_checks(llm)
+    finally:
+        llm._request_log.update(saved_log)
+        if saved_full is not None:
+            os.environ["ACE_REQUEST_LOG_FULL"] = saved_full
+
+
+def _request_log_checks(llm):
     u = gu.make_universe()
 
     def replies(model, messages, **kw):  # think-blocks make the returned text differ from the raw reply
         out = gu.HashChat(u.anon_universe)(model, messages, **kw)
         return f"<think>step</think>{out}" if gu.role_of(messages[0]["content"]) == "debater" else out
 
-    assert llm.get_request_log() is None, "the request log is off unless asked for"
+    assert llm.get_request_log() is None
     with _RealChat(replies) as off:
         res_off = _short_intra(gu.make_universe)
     with tempfile.TemporaryDirectory() as tmp:
@@ -433,7 +473,6 @@ def test_request_log():
 
         # ACE_REQUEST_LOG_FULL=1 stores the messages and the raw reply as well
         full = os.path.join(tmp, "full_requests.jsonl")
-        saved = os.environ.get("ACE_REQUEST_LOG_FULL")
         os.environ["ACE_REQUEST_LOG_FULL"] = "1"
         try:
             with _RealChat(replies) as client, llm.request_log(full):
@@ -441,10 +480,7 @@ def test_request_log():
                         {"role": "user", "content": "ü"}]
                 llm.chat("m", msgs, temperature=0.0, max_tokens=5)
         finally:
-            if saved is None:
-                os.environ.pop("ACE_REQUEST_LOG_FULL", None)
-            else:
-                os.environ["ACE_REQUEST_LOG_FULL"] = saved
+            os.environ.pop("ACE_REQUEST_LOG_FULL", None)  # test_request_log restores the caller's value
         (line,) = [json.loads(x) for x in open(full, encoding="utf-8")]
         assert line["messages"] == msgs and line["response"] == client.replies[0] and line["stop"] is None
         assert line["req_sha"] == _sha(client.requests[0])
@@ -477,6 +513,7 @@ def _check_memory_records(system, recs, spy=None, legacy=True, has_critic=True, 
         if ran:
             refl = rec["reflection"]
             assert refl["of_date"] == recs[k - 1]["date"]
+            assert refl["realized_through"] == rec.get("info_date", rec["date"]), (system, k)
             for key in ("lessons", "bullet_checks", "candidate_checks", "parse_ok", "realized_return_pct"):
                 assert key in refl, key
             assert set(refl["realized_return_pct"]) == set(recs[k - 1]["close_prices"])
@@ -486,10 +523,11 @@ def _check_memory_records(system, recs, spy=None, legacy=True, has_critic=True, 
         assert rec.get("curator", True), "an empty curator list is omitted"
         curator = rec.get("curator", [])
         for entry in curator:
-            assert set(entry) == {"lessons_in", "ops", "result"} and isinstance(entry["ops"], list)
+            assert set(entry) == {"lessons_in", "llm_call", "ops", "result"} and isinstance(entry["ops"], list)
+            assert entry["llm_call"] == bool(entry["lessons_in"])
             assert set(entry["result"]) == {"added_ids", "replaced", "removed", "updated"}
         n_cur = rec["tokens"]["by_role"].get("consolidator", {}).get("calls", 0)
-        assert sum(1 for e in curator if e["lessons_in"]) == n_cur, (system, k, "one entry per Curator call")
+        assert sum(1 for e in curator if e["llm_call"]) == n_cur, (system, k, "llm_call marks each Curator request")
         if ran and rec["reflection"]["lessons"]:
             assert curator and curator[0]["lessons_in"][:len(rec["reflection"]["lessons"])] == \
                 rec["reflection"]["lessons"], (system, k, "slow-loop lessons reach the Curator log")
@@ -609,8 +647,10 @@ def test_memory_logging_legacy_direct():
             for rd in rec["rounds"]:
                 if rd["reviewed"]:
                     assert rd["feedback"] == rd["feedback_full"][:300] and len(rd["lessons"]) == rd["n_lessons"]
-        n_cur = sum(1 for rec in recs for e in rec.get("curator", []) if e["lessons_in"])
+        n_cur = sum(1 for rec in recs for e in rec.get("curator", []) if e["llm_call"])
+        assert all(e["llm_call"] == bool(e["lessons_in"]) for rec in recs for e in rec.get("curator", []))
         assert all(rec.get("curator", True) for rec in recs), "an empty curator list is omitted"
+        assert all(rec["reflection"]["realized_through"] == rec["date"] for rec in recs[1:]), "lag 0: t itself"
         assert n_cur == calls.get("consolidator", 0), (name, n_cur, calls)
         assert sum(1 for rec in recs if "reflection" in rec) == calls.get("reflector", 0) == 10
         if name == "dual_permanent_adamo":
@@ -622,6 +662,54 @@ def test_memory_logging_legacy_direct():
                 assert any(rec["playbook_snapshot"] in s for s in spy_prompts if f" on {rec['date']}." in s)
     print("[decisions.jsonl] dual_permanent, ADAP-v1 and dual_permanent_adamo log playbook, reflection, curator "
           "and RiskTuner deltas")
+
+
+def test_memory_logging_dual_session():
+    """dual_session: the playbook changes every round, so each round logs the playbook its Solver and
+    critic saw, and there is one curator entry per round; logging leaves every request unchanged."""
+    from ace_harness import accounting, engine_monthly, harnesses
+    from ace_harness.agents import Consolidator, Debater, Solver
+    from ace_harness.risk_harness import ConvictionHarness
+
+    def run(logged):
+        u = gu.make_universe()
+        spy = _PromptSpy(u.anon_universe)
+        with tempfile.TemporaryDirectory() as tmp, _RealChat(spy):
+            solver = Solver(u, include_screener_tool=True, fallback_mode="equal_weight", max_tokens=800,
+                            prompt_style="monthly")
+            rh = ConvictionHarness(u)
+            fn = harnesses.make_dual_session(u, solver, Debater(), Consolidator(), max_rounds=5, risk_harness=rh)
+            log = os.path.join(tmp, "d_decisions.jsonl")
+            if logged:
+                fn = accounting.wrap_with_decision_log(fn, log, u, rh)
+            results = engine_monthly.run_backtest(u, fn, "2024-01-02", "2024-12-31", 1e6,
+                                                  os.path.join(tmp, "r.json"), 20)
+            recs = accounting.read_decisions(log) if logged else None
+        return spy, results, recs
+
+    plain, res_plain, _ = run(False)
+    spy, res, recs = run(True)
+    assert spy.calls == plain.calls and res == res_plain, "logging changed a request or a trade"
+    assert len(recs) == 11
+    multi = 0
+    for rec in recs:
+        for key in ("playbook_snapshot", "critic_playbook", "reflection", "risk_tuner_deltas"):
+            assert key not in rec, (rec["date"], key)
+        rounds = rec["rounds"]
+        multi += len(rounds) > 1
+        assert rounds[0]["playbook"] == _EMPTY_PLAYBOOK, "a fresh session memory every task"
+        prompts = [x for x in spy.solver_systems if f" on {rec['date']}." in x]
+        for rd in rounds:
+            assert rd["reviewed"] and any(f"more):\n{rd['playbook']}\n" in x for x in prompts), rec["date"]
+        curator = rec.get("curator", [])
+        assert len(curator) == len(rounds), "one consolidate call per round"
+        for rd, entry in zip(rounds, curator):
+            assert entry["lessons_in"] == rd["lessons"] and entry["llm_call"] == bool(rd["lessons"])
+        n_cur = rec["tokens"]["by_role"].get("consolidator", {}).get("calls", 0)
+        assert sum(e["llm_call"] for e in curator) == n_cur, rec["date"]
+    assert multi > 0, "some task must run more than one round for the per-round playbook to matter"
+    print("[decisions.jsonl] dual_session logs each round's playbook and one curator entry per round; "
+          "requests and trades unchanged")
 
 
 def test_logging_never_changes_decisions():
@@ -648,6 +736,7 @@ def run_all():
     test_lag1_end_to_end()
     test_memory_logging_run_monthly()
     test_memory_logging_legacy_direct()
+    test_memory_logging_dual_session()
     test_logging_never_changes_decisions()
     print("PROTOCOL TESTS PASSED")
 
