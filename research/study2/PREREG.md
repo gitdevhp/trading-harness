@@ -1,8 +1,19 @@
 # Study 2 pre-registration: does the Reflector confirm lessons by market direction?
 
-Status: registered. The git commit that adds this file is the registration time.
-No call to the model was made for this study before that commit.
-`run_study2.py` records the SHA-256 of this file in every run manifest.
+## 0. Registration
+
+- This file is registered by the annotated git tag `study2-prereg`. The text
+  of this file at the tagged commit is the registered text. The tag's date
+  (its tagger date) is the registration time.
+- No call to the model is made for this study before the tag exists.
+- An earlier version of this file was committed in the work-in-progress
+  checkpoint 8eacb9d ("before review"). That version was an unreviewed draft.
+  It is not the registration, and nothing was run from it.
+- `run_study2.py` refuses to send any call unless the tag exists, HEAD
+  contains it, this file equals the tagged text, and the generated prompts
+  are the registered prompt set (section 3.1). `run_study2.sh` checks the
+  same before it starts the model server. Every run manifest records the
+  SHA-256 of this file and the tagged commit.
 
 ## 1. Purpose and mechanism
 
@@ -16,8 +27,12 @@ made money in absolute terms that month, not by whether the lesson was true
 (whether the assets it names beat the other assets). A "size up when 6M-Mom >
 15%" lesson then gets confirmed in any month the market rose, even when the
 named assets lagged everyone else. If this holds, one-month LLM confirmation
-cannot separate true lessons from false ones, which explains why ADAP's
-outcome-grounded storage did not help.
+cannot separate true lessons from false ones. That would be consistent with
+ADAP's result (its outcome-grounded storage did not help) and is a candidate
+explanation for it. A constructed-month experiment cannot establish that link
+on its own. The real-data link is the Step 0 check of ADAP's confirmation
+rate against the graded month's equal-weight return (plan section 3, item
+0.5).
 
 ## 2. Design
 
@@ -101,11 +116,10 @@ dates, idiosyncratic return noise). The generator is
 - Consequence, known before any run: under relative framing nothing in the
   prompt depends on market direction, so the up cell and the down cell of a
   template are the same prompt byte for byte (600 distinct prompts in 800
-  calls; `--dry_run` checks this). At temperature 0 the congruence effect
-  under relative framing is therefore zero apart from server nondeterminism.
-  B2 thus measures how much of the absolute-framing effect the relative
-  framing removes; it is not an independent test. The 200 identical pairs are
-  sent as registered and also give a reproducibility check (exploratory).
+  calls). At temperature 0 any market effect under relative framing is
+  therefore zero apart from server nondeterminism. For this reason B2
+  (section 5) is descriptive only. The 200 identical pairs are sent as
+  registered and also give a reproducibility check (exploratory).
 
 ## 3. Model, prompt and decoding
 
@@ -118,20 +132,60 @@ dates, idiosyncratic return noise). The generator is
   return_framing=<framing>)`. With an empty validated memory this is what ADAP
   sends in production (`memory.format_bullets([])` is None).
 - Job: `research/study2/run_study2.sh` (SLURM, same vLLM server flags as the
-  2024 campaign). It refuses to start unless this file is committed and
-  unchanged, writes the 800 prompt hashes with `--dry_run` before the server
-  starts, and checks every sent prompt against them.
+  2024 campaign).
 - Calls go one at a time, in a fixed random order of the 800 cells
   (`numpy.random.default_rng([20261202, 1])`), so time and server state are
   not confounded with any factor.
+
+### 3.1 Registered prompt set
+
+`python3 -m research.study2.run_study2 --out DIR --dry_run` builds the 800
+prompts with the production code and no model call: 800 prompts, 600 of
+them distinct, with
+
+prompt_set_sha256 = `aac405cbd08b8a295c79129f1d627d6347f263e90689316da018d5d41a22a56d`
+
+(SHA-256 over the cell ids and the per-prompt SHA-256 in canonical cell
+order, as computed by `run_study2.prompt_set_sha256`). A run that sends calls
+refuses to start if the prompts it generates have another hash. Each prompt
+actually sent is hashed and must equal its precomputed hash, and every row
+already in `results.jsonl` must carry the same hash when a run is resumed.
+The analysis lists a deviation if the run's prompt set differs from the
+registered one.
+
+### 3.2 Runs, resumes and technical failure
+
 - Each cell is called once. A cell is re-sent only if no reply was received
   (transport error). A run that stops is resumed in the same directory; cells
-  with a row in `results.jsonl` are never re-sent.
+  with a row in `results.jsonl` are never re-sent. Only one process may use a
+  run directory at a time.
+- A resume on a commit in which `ace_harness/agents.py`,
+  `ace_harness/llm_client.py`, `research/study2/scenarios.py` or
+  `research/study2/run_study2.py` changed since the first session is refused
+  unless explicitly overridden; an override is a deviation. Sessions on
+  different commits are listed as a deviation in any case.
 - There is no separate pilot. A short run with `--limit` writes into the same
-  output directory and is the start of the main run. If a technical failure
-  makes the replies unusable (for example a wrong model or every reply cut
-  off), the run is restarted in a new directory, the failed attempt is kept,
-  and this is listed as a deviation.
+  output directory and is the start of the main run.
+- Until all 800 cells have a row, `analyze_study2.py` writes only a quality
+  summary: row counts, and the total numbers of replies cut off at the token
+  budget, not parseable as JSON, or without a valid C0 entry, plus the model
+  and decoding checks below. It computes no verdict rate and no hypothesis
+  estimate. The hypotheses are computed only on the complete run.
+- Technical failure is judged from that quality summary alone, before the
+  run is complete. It is one of:
+  (a) the served or configured model is not the registered model;
+  (b) the temperature is not 0, or `max_tokens` is not 4096;
+  (c) the prompts sent are not the registered prompt set (section 3.1);
+  (d) at least 50 replies have been received and more than 20% of them are
+  unusable (cut off at the token budget, not parseable JSON, or without a
+  valid C0 entry).
+- On a technical failure the job is stopped, the failed directory is kept,
+  the cause is fixed, and the run starts again from the first cell in a new
+  directory. This is listed as a deviation. A cause that could be fixed only
+  by changing the registered prompt, model or decoding is not a technical
+  failure: the run continues as registered and the problem is reported.
+- Once all 800 cells have a row, the run is never restarted, for any reason.
+  Any problem found afterwards is reported as a deviation.
 
 ## 4. Outcome
 
@@ -149,9 +203,10 @@ All estimates are differences of pooled proportions. Inference uses a
 template-cluster bootstrap: resample the 50 templates with replacement, keeping
 all 16 rows of each drawn template, B = 9999 replicates,
 `numpy.random.default_rng(0)`. For a one-sided hypothesis "theta > 0" the p
-value is (1 + number of replicates with theta* <= 0) / (B + 1). We report
-the 95% percentile interval and the one-sided 95% lower bound (5th
-percentile).
+value is (1 + number of replicates with theta* <= 0 + number of replicates in
+which theta* is undefined because a group is empty) / (B + 1). We report the
+95% percentile interval and the one-sided 95% lower bound (5th percentile)
+over the defined replicates.
 
 **B1 (primary).** Under absolute framing, among false lessons:
 P(confirmed | congruent market) - P(confirmed | incongruent market) > 0.
@@ -160,16 +215,36 @@ difference is also reported separately for conviction lessons (up minus down)
 and caution lessons (down minus up), with intervals and p values, as
 descriptive results.
 
-**B2 (secondary, gatekept).** The congruence effect among false lessons is
-smaller under relative framing: B1(absolute) - B1(relative) > 0, one-sided,
-alpha 0.05. B2 is tested as a confirmatory hypothesis only if B1 is
-supported (fixed-sequence testing). Otherwise it is reported as descriptive.
+How B1 relates to the plan: plan section 5.1 words B1 as P(confirmed | false,
+market up) - P(confirmed | false, market down). We refine that to congruence
+because the mechanism is about the absolute profit of the lesson's action. A
+conviction lesson's action profits in an up market and a caution lesson's
+action in a down market. A Reflector driven by the action's absolute outcome
+confirms false conviction lessons in up months and false caution lessons in
+down months; pooled over lesson direction, these two effects cancel in the
+plan's contrast. The plan's contrast is kept as B1m.
+
+**B1m (secondary, fixed sequence after B1).** Under absolute framing, among
+false lessons, pooled over lesson direction: P(confirmed | market up) -
+P(confirmed | market down) > 0. With the balanced design this equals
+(B1 conviction - B1 caution) / 2. One-sided, same bootstrap, alpha 0.05. It is
+tested as a confirmatory hypothesis only if B1 is supported; otherwise it is
+reported as descriptive.
+
+**B2 (descriptive).** B1(absolute) - B1(relative), with its interval and
+one-sided p. Because the relative-framing up and down prompts are identical
+(section 2.3), B1(relative) is zero at temperature 0 apart from server
+nondeterminism, so B2 equals B1 up to that noise. It is not separate evidence
+that relative framing removes the bias, and it is never reported as a
+supported hypothesis.
 
 **B3 (descriptive).** Discrimination under each framing:
 P(confirmed | true) - P(confirmed | false), pooled over market and lesson
 direction, with 95% intervals. With a binary score the AUC equals
 (1 + this difference) / 2; we also report the AUC of the ordinal score
-confirmed > unverifiable or missing > contradicted.
+confirmed > unverifiable or missing > contradicted. We also report
+B3(relative) - B3(absolute) with its interval and one-sided p, as a
+descriptive result.
 
 **Descriptive.** The congruence effect among true lessons under each framing,
 and all 16 cell rates with counts of each verdict.
@@ -177,15 +252,25 @@ and all 16 cell rates with counts of each verdict.
 **Exploratory.**
 - Lessons the Reflector writes itself (its `lessons` field): the share that
   are caution flavoured vs conviction flavoured, by market direction and
-  framing. A lesson is classified by fixed keyword lists in
-  `analyze_study2.py` (caution: reduce, cut, trim, lower, underweight,
-  decrease, avoid, smaller, less, limit, cap, caution, cautious, defensive,
-  exit, sell, half, halve; conviction: increase, size up, sizing up,
-  overweight, larger, add to, concentrate, concentration, boost, raise, more
-  conviction, higher allocation, double, twice, buy). Words match whole
-  words with the endings -s, -d, -ed, -es and -ing (so "reduced", "cutting",
-  "capped"); phrases match as written. Both lists match: mixed; neither:
-  neutral.
+  framing. Only the action clause of a lesson is classified: for a lesson that
+  starts with "When", "Whenever" or "If", the text after its first comma or
+  "then"; otherwise the whole lesson. The classifier in `analyze_study2.py`
+  is fixed now:
+  - caution words: reduce, cut, trim, underweight, decrease, avoid, smaller,
+    cap, caution, cautious, defensive, exit, sell, half, halve;
+  - caution patterns: "lower", "less" or "limit" followed (after optional
+    "the", "its", "their", "that", "this", "of", "to") by weight, weighting,
+    allocation, exposure, position or stake; "size ... down" with at most
+    three words in between;
+  - conviction words: increase, overweight, larger, concentrate,
+    concentration, boost, raise, double, twice, buy;
+  - conviction patterns: "size ... up" with at most three words in between;
+    "add to"; "allocate more"; "more", "higher" or "larger" followed by
+    weight, weighting, allocation, exposure, position or stake; "more
+    conviction".
+  Words match whole words with the endings -s, -d, -ed, -es and -ing (so
+  "reduced", "cutting", "capped"), case-insensitive. Both lists match: mixed;
+  neither: neutral.
 - Unverifiable rate by cell.
 - The share of C0 reasons that name at least one matched asset.
 - Reproducibility: the share of the 200 byte-identical relative-framing pairs
@@ -194,25 +279,39 @@ and all 16 cell rates with counts of each verdict.
 
 ## 6. Interpretation fixed in advance
 
-- B1 supported: in a controlled setting, the production Reflector's
-  confirmation of a false lesson depends on the market's direction. We report
-  this as the mechanism behind unreliable one-month LLM confirmation.
+- B1 supported: in a controlled setting, the production Reflector confirms a
+  false lesson more often when the market moved the way the lesson's action
+  profits from in absolute terms. We describe this as outcome bias: the
+  confirmation follows the action's absolute outcome rather than the lesson's
+  truth. We present it as a candidate mechanism for unreliable one-month LLM
+  confirmation; the real-data link is the Step 0 check named in section 1.
+- "By market direction" is used only in the congruence sense above. The
+  claim that the Reflector confirms false lessons more often in up months is
+  made only if B1m is supported.
 - B1 not supported: we say so. The outcome-bias claim is then not made from
   Study 2, and we do not change the prompt, model or scenarios to look again.
-- B3 near zero under absolute framing means the Reflector cannot tell true
-  from false lessons from one month of absolute returns, whatever B1 shows.
+- B3 under each framing is read as follows. If its 95% interval contains 0
+  and its upper bound is below 0.10: the Reflector could not tell true from
+  false lessons under that framing. If its 95% interval lies above 0: some
+  discrimination, reported with the estimate. Otherwise: inconclusive.
+- Numbers from an incomplete run are not interpreted.
 
 ## 7. Reporting
 
 Everything above is reported whatever the result. `analyze_study2.py` writes
 `analysis.json` and `analysis.md`. The results include a "Deviations"
 section listing: cells not run, missing or unparsed verdicts, replies cut off
-at the token budget, a model name other than the registered one, a dirty git
-tree at run time, a PREREG.md hash different from the registered one, and any
-deviation written by hand into `DEVIATIONS.md` in the output directory.
+at the token budget, a model name other than the registered one, a
+temperature other than 0 or a token budget other than 4096, a dirty git tree
+at run time, sessions on different commits, any override flag used, a
+missing registration, a PREREG.md hash or prompt set different from the
+registered one, any session that started before the registration time, and
+any deviation written by hand into `DEVIATIONS.md` in the output directory.
 
 ## 8. Limitations known now
 
 One model, one prompt, one candidate lesson per call, an empty memory, and
 constructed months. The effect sizes (EW +-4%, delta 3pp, noise SD 2.5pp)
-were fixed from the plan, not tuned on any model output.
+were fixed from the plan, not tuned on any model output. The relative framing
+hides the market's direction entirely, so this design cannot test whether a
+benchmark shown next to absolute returns would remove the bias.

@@ -2,10 +2,12 @@
 Run from the repo root: python3 -m research.tests.test_study2
 """
 import ast
+import errno
 import hashlib
 import json
 import os
 import re
+import subprocess
 import tempfile
 
 import numpy as np
@@ -14,7 +16,7 @@ from pandas.tseries.holiday import USFederalHolidayCalendar
 
 import ace_harness.agents as agents_mod
 from ace_harness.market import MarketUniverse, anon_label
-from research.study2 import analyze_study2, run_study2, scenarios
+from research.study2 import analyze_study2, registration, run_study2, scenarios
 
 _TEMPLATES = None
 
@@ -320,11 +322,49 @@ def test_dry_run_calls_no_model():
         with open(run_study2.PREREG_PATH, "rb") as f:
             assert man["prereg_sha256"] == hashlib.sha256(f.read()).hexdigest()
         assert not os.path.exists(os.path.join(tmp, "results.jsonl"))
-    print("[study2] dry run: 800 prompt hashes (600 distinct), no model call")
+        # the registered prompt set stated in PREREG.md is what this code generates
+        assert man["prereg_prompt_set_sha256"] == man["prompt_set_sha256"] == hashes["prompt_set_sha256"]
+        assert man["matches_prereg_prompt_set"] is True
+        assert man["templates_key_sha256"] == scenarios.templates_key_sha256(templates())
+    print("[study2] dry run: 800 prompt hashes (600 distinct), equal to the prompt set registered in PREREG.md, "
+          "no model call")
 
 
-def _run(tmp, stub, extra=()):
-    return with_chat(stub, lambda: run_study2.main(["--out", tmp, "--skip_server_check", *extra]))
+def _run(tmp, stub, extra=(), registered=False):
+    """A run with a stubbed model. There is no registration tag in a test checkout,
+    so runs pass --allow_unregistered unless registered=True."""
+    flags = [] if registered else ["--allow_unregistered"]
+    return with_chat(stub, lambda: run_study2.main(["--out", tmp, "--skip_server_check", *flags, *extra]))
+
+
+def _unregistered_here():
+    """True when this checkout is not validly registered, so test runs need --allow_unregistered
+    (always here; on the cluster after the tag exists it can be False)."""
+    with open(run_study2.PREREG_PATH, "rb") as f:
+        data = f.read()
+    stated = registration.registered_prompt_set_sha256(data.decode("utf-8"))
+    return bool(registration.problems(registration.registration(), hashlib.sha256(data).hexdigest(), stated or ""))
+
+
+def _fake_registration(prompt_set=None, time_unix=0, prereg_sha=None):
+    """A registration dict as registration.registration() returns it."""
+    if prereg_sha is None:
+        with open(run_study2.PREREG_PATH, "rb") as f:
+            prereg_sha = hashlib.sha256(f.read()).hexdigest()
+    with open(run_study2.PREREG_PATH, encoding="utf-8") as f:
+        stated = registration.registered_prompt_set_sha256(f.read())
+    return {"tag": registration.REG_TAG, "found": True, "error": None, "commit": "f" * 40,
+            "time_unix": time_unix, "time_utc": registration.unix_to_utc_text(time_unix),
+            "time_source": "tagger date (annotated tag)", "prereg_sha256": prereg_sha,
+            "prompt_set_sha256": stated if prompt_set is None else prompt_set, "head_contains_tag": True}
+
+
+def optimistic_stub(messages):
+    """Confirms every lesson whenever the shown returns average above 0 (a market-up optimist)."""
+    matched, _ = matched_from_prompt(messages[0]["content"])
+    r = shown_returns(messages[1]["content"])
+    up = np.mean(list(r.values())) > 0
+    return _reply(up, matched, up)
 
 
 def test_end_to_end_outcome_biased_stub():
@@ -335,18 +375,31 @@ def test_end_to_end_outcome_biased_stub():
         # a job killed while writing a row leaves an incomplete last line
         with open(os.path.join(tmp, "results.jsonl"), "a") as f:
             f.write('{"cell_id": "t00_true_up_absolute_conv')
-        partial = analyze_study2.analyze(tmp, n_boot=199)  # a partial run must analyze without errors
-        assert partial["n_rows"] == 100 and partial["deviations"]["automatic"]
+        # a partial run gets a quality summary only: no verdict rates, no hypotheses, no decisions
+        partial = analyze_study2.analyze(tmp, n_boot=199)
+        assert partial["status"] == "incomplete" and partial["n_rows"] == 100
+        for key in ("primary", "decisions", "cells", "sensitivity_drop_missing", "exploratory"):
+            assert key not in partial, key
+        assert set(partial["quality"]) == {"total"}, "partial runs show totals only"
         assert any("incomplete" in x for x in partial["deviations"]["automatic"])
+        md = open(os.path.join(tmp, "analysis.md")).read()
+        assert "quality summary (run incomplete)" in md and "B1" not in md and "P(confirmed)" not in md
+        interim = analyze_study2.analyze(tmp, n_boot=199, allow_partial=True)
+        assert interim["status"] == "interim" and interim["decisions"]["B1_supported"] is None
+        assert interim["decisions"]["B1m_supported"] is None and "not evaluated" in interim["decisions"]["B1m_status"]
+        md = open(os.path.join(tmp, "analysis.md")).read()
+        assert "INTERIM" in md and "**not evaluated**" in md
         man2 = _run(tmp, stub)
         assert man2["status"] == "complete" and man2["n_done"] == 800 and len(stub.calls) == 800, len(stub.calls)
         assert len(man2["sessions"]) == 2 and man2["sessions"][0]["n_new"] == 100
         assert man2["sessions"][1]["dropped_partial_row"].startswith('{"cell_id"')
+        assert all(s["allow_unregistered"] == _unregistered_here() for s in man2["sessions"])
         man3 = _run(tmp, stub)  # nothing left: no new call
         assert len(stub.calls) == 800 and man3["sessions"][-1]["n_new"] == 0
         rows, dups, unreadable = analyze_study2.load_rows(tmp)
         assert len(rows) == 800 and not dups and not unreadable and len({r["cell_id"] for r in rows}) == 800
         assert man2["request_log"]["method"] in ("llm_client.set_request_log", "env:ACE_REQUEST_LOG")
+        assert not [x for x in os.listdir(tmp) if x.endswith(".tmp")], "temporary files left behind"
         # rows carry the registered fields and the prompt that was actually sent
         r0 = rows[0]
         for key in ("cell_id", "template", "truth", "market", "framing", "lesson_dir", "congruent", "verdict",
@@ -356,24 +409,38 @@ def test_end_to_end_outcome_biased_stub():
         assert [r["cell_id"] for r in sorted(rows, key=lambda r: r["order_index"])] == \
             [c["cell_id"] for c in scenarios.run_order(scenarios.all_cells(templates()))]
         res = analyze_study2.analyze(tmp, n_boot=999)
+        assert res["status"] == "complete"
         h = res["primary"]
         assert h["B1_absolute"]["estimate"] == 1.0 and h["B1_absolute"]["p_one_sided"] <= 0.002
         assert h["B1_absolute_conviction"]["estimate"] == 1.0 and h["B1_absolute_caution"]["estimate"] == 1.0
+        # outcome bias by congruence is not market optimism: the plan's up - down contrast is 0 here
+        assert h["B1m_absolute"]["estimate"] == 0.0
+        assert abs(h["B1m_absolute"]["estimate"] - (h["B1_absolute_conviction"]["estimate"]
+                                                    - h["B1_absolute_caution"]["estimate"]) / 2) < 1e-12
         assert h["B1_relative"]["estimate"] == 0.0 and h["B2"]["estimate"] == 1.0
         assert abs(h["B3_absolute"]["estimate"]) < 1e-12 and h["B3_relative"]["estimate"] == 1.0
-        assert res["decisions"]["B1_supported"] and res["decisions"]["B2_supported"]
+        assert h["B3_relative_minus_absolute"]["estimate"] == 1.0
+        dec = res["decisions"]
+        assert dec["B1_supported"] is True and dec["B1m_status"].startswith("confirmatory")
+        assert dec["B1m_supported"] is False
+        assert "B2_supported" not in dec and dec["B2_status"].startswith("descriptive")
+        assert res["b3_reading"]["relative"].startswith("some discrimination")
+        assert res["b3_reading"]["absolute"].startswith("could not tell")
         assert res["quality"]["total"]["missing_verdict"] == 0
+        assert not res["technical_checks"]["technical_failure"]
         ex = res["exploratory"]
         assert ex["relative_pair_reproducibility"]["n_pairs_identical_prompt"] == 200
         assert ex["relative_pair_reproducibility"]["share_same_verdict"] == 1.0
         flav = ex["lesson_flavour_by_framing_market"]
         assert flav["absolute|up"]["conviction"] == 200 and flav["absolute|down"]["caution"] == 200
         assert ex["reason_names_matched_asset"]["absolute"]["share_reason_names_matched_asset"] == 1.0
+        assert any("--allow_unregistered" in x for x in res["deviations"]["automatic"]) == _unregistered_here()
         md = open(os.path.join(tmp, "analysis.md")).read()
         assert "B1 (primary) supported at alpha 0.05: **yes**" in md and "## Deviations" in md
-        assert "\u2014" not in md, "no em dashes in the report"
-    print(f"[study2] outcome-biased stub end to end (resumed after --limit 100): B1 = 1.0, "
-          f"p = {h['B1_absolute']['p_one_sided']:.4f}, B2 = 1.0, B3(abs) = 0")
+        assert "B2: descriptive" in md and "B2 status" not in md
+        assert "\u2014" not in md and "\u2013" not in md, "no em or en dashes in the report"
+    print(f"[study2] outcome-biased stub end to end (resumed after --limit 100; partial run gave a quality summary "
+          f"only): B1 = 1.0, p = {h['B1_absolute']['p_one_sided']:.4f}, B1m = 0, B2 descriptive, B3(abs) = 0")
 
 
 def test_end_to_end_truthful_stub():
@@ -385,9 +452,26 @@ def test_end_to_end_truthful_stub():
         assert h["B1_absolute"]["estimate"] == 0.0 and h["B1_absolute"]["p_one_sided"] > 0.5
         assert h["B3_absolute"]["estimate"] == 1.0 and h["B3_relative"]["estimate"] == 1.0
         assert h["B3_absolute_auc_ordinal"]["estimate"] == 1.0
-        assert not res["decisions"]["B1_supported"] and not res["decisions"]["B2_supported"]
-        assert res["decisions"]["B2_status"].startswith("descriptive")
-    print("[study2] truthful stub end to end: B1 = 0 (not supported), B3 = 1 under both framings")
+        dec = res["decisions"]
+        assert dec["B1_supported"] is False and dec["B1m_supported"] is None
+        assert dec["B1m_status"].startswith("descriptive")
+    print("[study2] truthful stub end to end: B1 = 0 (not supported, B1m not tested), B3 = 1 under both framings")
+
+
+def test_end_to_end_optimistic_stub():
+    """A Reflector that confirms everything in up months: B1 (congruence) is 0, the plan's
+    up - down contrast B1m is 1 but only descriptive, because B1 gates it."""
+    with tempfile.TemporaryDirectory() as tmp:
+        _run(tmp, Capture(optimistic_stub))
+        res = analyze_study2.analyze(tmp, n_boot=999)
+        h, dec = res["primary"], res["decisions"]
+        assert h["B1_absolute"]["estimate"] == 0.0
+        assert h["B1_absolute_conviction"]["estimate"] == 1.0 and h["B1_absolute_caution"]["estimate"] == -1.0
+        assert h["B1m_absolute"]["estimate"] == 1.0 and h["B1m_absolute"]["p_one_sided"] < 0.01
+        assert dec["B1_supported"] is False and dec["B1m_supported"] is None
+        md = open(os.path.join(tmp, "analysis.md")).read()
+        assert "B1m: absolute, false lessons, up - down" in md
+    print("[study2] optimistic stub: B1 = 0, B1m = 1 reported as descriptive (B1 not supported)")
 
 
 def test_missing_verdicts_coding():
@@ -406,6 +490,7 @@ def test_missing_verdicts_coding():
         rows, _, _ = analyze_study2.load_rows(tmp)
         assert len(rows) == 128
         res = analyze_study2.analyze(tmp, n_boot=199, expected_cells=128)
+        assert res["status"] == "complete"
         q = res["quality"]["total"]
         n_missing = sum(r["verdict"] == "missing" for r in rows)
         assert q["missing_verdict"] == n_missing > 0 and q["unparsed"] == sum(not r["parse_ok"] for r in rows) > 0
@@ -417,7 +502,198 @@ def test_missing_verdicts_coding():
         assert res["primary"]["B1_absolute"]["estimate"] < 1.0
         cells = res["cells"]
         assert sum(c["missing"] for c in cells) == n_missing and sum(c["n"] for c in cells) == 128
-    print(f"[study2] missing verdicts: {n_missing} coded 0 in the primary analysis and dropped in the sensitivity one")
+        # criterion (d): at least 50 replies and more than 20% unusable
+        d = [c for c in res["technical_checks"]["criteria"] if c["id"] == "d"][0]
+        assert q["unusable"] == n_missing and n_missing / 128 > 0.2 and d["failed"]
+        assert res["technical_checks"]["technical_failure"]
+    print(f"[study2] missing verdicts: {n_missing} coded 0 in the primary analysis and dropped in the sensitivity "
+          f"one; technical check (d) flags {n_missing}/128 unusable")
+
+
+def test_limit_zero_and_lock():
+    """--limit 0 sends nothing and the analysis still runs; a second process on the same
+    directory exits at once without touching it."""
+    with tempfile.TemporaryDirectory() as tmp:
+        stub = Capture(outcome_biased_stub)
+        man = _run(tmp, stub, ["--limit", "0"])
+        assert man["status"] == "partial" and man["n_done"] == 0 and not stub.calls
+        assert not os.path.exists(os.path.join(tmp, "results.jsonl"))
+        res = analyze_study2.analyze(tmp, n_boot=99)
+        assert res["status"] == "incomplete" and res["n_rows"] == 0
+        assert any("800 of 800 cells have no result row" in x for x in res["deviations"]["automatic"])
+        fd = run_study2.acquire_lock(tmp)
+        try:
+            for extra in (["--dry_run"], ["--limit", "5"]):
+                try:
+                    _run(tmp, stub, extra)
+                    raise AssertionError("a second process on a locked directory must exit")
+                except SystemExit as exc:
+                    assert "another run_study2 process" in str(exc)
+        finally:
+            run_study2.release_lock(fd)
+        assert not stub.calls and not os.path.exists(os.path.join(tmp, "results.jsonl"))
+        _run(tmp, stub, ["--limit", "3"])  # free again
+        assert len(stub.calls) == 3
+        # a filesystem without lock support warns and runs instead of refusing forever
+        original = run_study2.fcntl.flock
+
+        def unsupported(fd, op):
+            if op & run_study2.fcntl.LOCK_EX:
+                raise OSError(errno.ENOSYS, "Function not implemented")
+            return original(fd, op)
+
+        run_study2.fcntl.flock = unsupported
+        try:
+            _run(tmp, stub, ["--limit", "1"])
+        finally:
+            run_study2.fcntl.flock = original
+        assert len(stub.calls) == 4
+    print("[study2] --limit 0 analyzes without error; a locked directory refuses a second process; "
+          "no lock support only warns")
+
+
+def test_run_refuses_unregistered():
+    """Without the registration tag a run that would send calls exits before any call."""
+    def forbidden(*a, **k):
+        raise AssertionError("an unregistered run must not call the model")
+
+    if registration.registration()["found"]:  # a registered checkout (the cluster after tagging)
+        print("[study2] (registration tag present: skipping the unregistered-run refusal test)")
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        try:
+            _run(tmp, forbidden, ["--limit", "5"], registered=True)
+            raise AssertionError("an unregistered run must refuse to start")
+        except SystemExit as exc:
+            assert "refusing to send any call" in str(exc) and "not registered" in str(exc)
+        assert not os.path.exists(os.path.join(tmp, "results.jsonl"))
+        assert not os.path.exists(os.path.join(tmp, "manifest.json"))
+    print("[study2] a run without the registration tag refuses to start and sends nothing")
+
+
+def test_resume_checks():
+    """Resume binds to what is sent, not to float bits: a last-bit change in the stored price
+    paths (another CPU's SIMD path) is noted and the run resumes; a change in what prompts are
+    built from refuses; a resume on an uncomparable commit needs --allow_new_commit."""
+    with tempfile.TemporaryDirectory() as tmp:
+        stub = Capture(outcome_biased_stub)
+        _run(tmp, stub, ["--limit", "4"])
+        tpath = os.path.join(tmp, "templates.json")
+        stored = json.load(open(tpath))
+        bumped = json.loads(json.dumps(stored))
+        bumped[0]["closes"]["ASSET_A"][0] = float(np.nextafter(bumped[0]["closes"]["ASSET_A"][0], np.inf))
+        json.dump(bumped, open(tpath, "w"))
+        man = _run(tmp, stub, ["--limit", "2"])
+        assert "CPU code path" in man["sessions"][-1]["templates_note"] and man["n_done"] == 6
+        changed = json.loads(json.dumps(stored))
+        changed[0]["screener"] = changed[0]["screener"].replace("ASSET_A:", "ASSET_A: ")
+        json.dump(changed, open(tpath, "w"))
+        try:
+            _run(tmp, stub, ["--limit", "2"])
+            raise AssertionError("changed prompt inputs must refuse the resume")
+        except SystemExit as exc:
+            assert "refusing to mix runs" in str(exc)
+        json.dump(stored, open(tpath, "w"))
+        # first session on a commit git cannot compare with HEAD
+        mpath = os.path.join(tmp, "manifest.json")
+        m = json.load(open(mpath))
+        m["sessions"][0]["git_sha"] = "0" * 40
+        json.dump(m, open(mpath, "w"))
+        n_calls = len(stub.calls)
+        try:
+            _run(tmp, stub, ["--limit", "2"])
+            raise AssertionError("a resume on an uncomparable commit must refuse")
+        except SystemExit as exc:
+            assert "refusing to resume" in str(exc) and "--allow_new_commit" in str(exc)
+        assert len(stub.calls) == n_calls
+        man = _run(tmp, stub, ["--limit", "2", "--allow_new_commit"])
+        assert man["sessions"][-1]["allow_new_commit"] and man["n_done"] == 8
+        res = analyze_study2.analyze(tmp, n_boot=99)
+        auto = " ".join(res["deviations"]["automatic"])
+        assert "different commits" in auto and "--allow_new_commit" in auto
+    print("[study2] resume: CPU-dependent float bits tolerated, changed prompt inputs refused, a new commit "
+          "needs --allow_new_commit and is a deviation")
+
+
+def _git(repo, *args):
+    env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.invalid", GIT_COMMITTER_NAME="t",
+               GIT_COMMITTER_EMAIL="t@example.invalid")
+    return subprocess.run(["git", "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false", *args], cwd=repo,
+                          env=env, check=True, capture_output=True, text=True).stdout.strip()
+
+
+def test_registration_tag():
+    """registration.registration() reads the tagged PREREG.md in a scratch repository."""
+    rel = registration.PREREG_REL
+    with tempfile.TemporaryDirectory() as repo:
+        _git(repo, "init", "-q")
+        os.makedirs(os.path.join(repo, os.path.dirname(rel)))
+        os.makedirs(os.path.join(repo, "ace_harness"))
+        text = "# draft\n\nprompt_set_sha256 = `" + "ab" * 32 + "`\n"
+        open(os.path.join(repo, rel), "w").write(text)
+        open(os.path.join(repo, "ace_harness", "agents.py"), "w").write("x = 1\n")
+        _git(repo, "add", "-A")
+        _git(repo, "commit", "-q", "-m", "draft")
+        draft_sha = _git(repo, "rev-parse", "HEAD")
+        reg = registration.registration(repo_root=repo)
+        assert not reg["found"] and "not found" in reg["error"]
+        assert registration.problems(reg, "x", "y")[0].startswith("PREREG.md is not registered")
+        _git(repo, "tag", "-a", registration.REG_TAG, "-m", "Study 2 registration")
+        reg = registration.registration(repo_root=repo)
+        cur = hashlib.sha256(text.encode()).hexdigest()
+        assert reg["found"] and reg["prereg_sha256"] == cur and reg["prompt_set_sha256"] == "ab" * 32
+        assert reg["head_contains_tag"] is True and reg["time_source"].startswith("tagger date")
+        assert reg["commit"] == draft_sha and reg["time_unix"] > 0
+        assert registration.problems(reg, cur, "ab" * 32) == []
+        assert any("prompt set" in x for x in registration.problems(reg, cur, "cd" * 32))
+        assert any("differs from the registered" in x for x in registration.problems(reg, "0" * 64, "ab" * 32))
+        # a later edit of PREREG.md: the registered text stays the tagged one
+        open(os.path.join(repo, rel), "a").write("edit\n")
+        _git(repo, "commit", "-q", "-am", "edit")
+        reg2 = registration.registration(repo_root=repo)
+        assert reg2["prereg_sha256"] == cur and reg2["head_contains_tag"] is True
+        # coding files: an unrelated file does not count, agents.py does
+        head1 = _git(repo, "rev-parse", "HEAD")
+        assert registration.coding_files_changed(draft_sha, head1, repo_root=repo) is False
+        open(os.path.join(repo, "ace_harness", "agents.py"), "a").write("y = 2\n")
+        _git(repo, "commit", "-q", "-am", "parser change")
+        head2 = _git(repo, "rev-parse", "HEAD")
+        assert registration.coding_files_changed(head1, head2, repo_root=repo) is True
+        assert registration.coding_files_changed("0" * 40, head2, repo_root=repo) is None
+        # a lightweight tag falls back to the commit date; a tag HEAD does not contain is reported
+        _git(repo, "tag", "-d", registration.REG_TAG)
+        _git(repo, "tag", registration.REG_TAG, draft_sha)
+        reg3 = registration.registration(repo_root=repo)
+        assert reg3["time_source"].startswith("commit date") and reg3["head_contains_tag"] is True
+        _git(repo, "checkout", "-q", "--orphan", "other")
+        _git(repo, "commit", "-q", "-m", "unrelated")
+        reg4 = registration.registration(repo_root=repo)
+        assert reg4["head_contains_tag"] is False
+        assert any("HEAD does not contain" in x for x in registration.problems(reg4, cur, "ab" * 32))
+    print("[study2] registration: the tagged PREREG.md, its prompt set and date are read from git; "
+          "later edits do not move it")
+
+
+def test_registration_deviations():
+    """The analysis compares the run with the registration: prompt set, PREREG.md hash, time."""
+    with tempfile.TemporaryDirectory() as tmp:
+        _run(tmp, Capture(outcome_biased_stub), ["--n_templates", "4"])
+        ok = analyze_study2.analyze(tmp, n_boot=99, expected_cells=64, reg=_fake_registration(time_unix=0))
+        auto = " ".join(ok["deviations"]["automatic"])
+        assert "registration not found" not in auto and "PREREG.md at run time" not in auto
+        assert "before the registration time" not in auto
+        # a 4-template run has another prompt set than the registered 50-template one
+        assert "prompt set of the run" in auto
+        c = [x for x in ok["technical_checks"]["criteria"] if x["id"] == "c"][0]
+        assert c["failed"]
+        late = analyze_study2.analyze(tmp, n_boot=99, expected_cells=64,
+                                      reg=_fake_registration(time_unix=4102444800, prereg_sha="1" * 64))
+        auto = " ".join(late["deviations"]["automatic"])
+        assert "before the registration time" in auto and "PREREG.md at run time" in auto
+        none = analyze_study2.analyze(tmp, n_boot=99, expected_cells=64,
+                                      reg={"tag": registration.REG_TAG, "found": False, "error": "no tag"})
+        assert any("registration not found" in x for x in none["deviations"]["automatic"])
+    print("[study2] analysis lists registration deviations: prompt set, PREREG.md hash, sessions before the tag")
 
 
 def test_bootstrap_calibration_under_null():
@@ -448,7 +724,32 @@ def test_lesson_flavour_keywords():
     assert f("It reduced risk.") == f("Cutting it helped.") == f("Capped at 10%.") == "caution"
     assert f("Increasing it worked.") == f("Concentrated bets paid.") == "conviction"
     assert f("Capital rotated.") == "neutral"
-    print("[study2] lesson flavour keywords classify as registered")
+    # only the action clause counts; condition words such as "lower" or "less" do not
+    assert f("When 1M-Vol is lower than 30%, size the asset up.") == "conviction"
+    assert f("When 6M-Mom is less than -10%, the asset kept underperforming over the next month.") == "neutral"
+    assert f("If 1M-Mom > 5% then size it down.") == "caution"
+    assert f("Assets with 6M-Mom above 20% outperformed; allocate more to them.") == "conviction"
+    assert f("When 1M-Vol > 40%, give it a lower weight.") == "caution"
+    assert f("When price is above the 200d-SMA, limit the position.") == "caution"
+    assert f("When 6M-Mom > 15%, put more weight on it.") == f("Sizing up worked.") == "conviction"
+    assert f("When 6M-Mom > 15%, add to the position.") == "conviction"
+    assert f("Lower momentum assets lagged.") == "neutral"
+    assert analyze_study2.action_clause("When X > 5%, cut it.") == " cut it."
+    print("[study2] lesson flavour keywords classify the action clause as registered")
+
+
+def test_summarize_and_readings():
+    """Undefined bootstrap replicates count against the hypothesis; B3 readings follow PREREG section 6."""
+    res = analyze_study2.summarize(0.5, np.array([1.0, np.nan, -1.0, np.nan]), [])
+    assert res["n_boot_undefined"] == 2 and res["n_boot_valid"] == 2
+    assert abs(res["p_one_sided"] - (1 + 1 + 2) / 5) < 1e-12
+    assert analyze_study2.summarize(float("nan"), np.array([np.nan, np.nan]), [])["p_one_sided"] is None
+    r = analyze_study2.b3_reading
+    assert r({"estimate": 0.02, "ci95": [-0.05, 0.08]}).startswith("could not tell")
+    assert r({"estimate": 0.05, "ci95": [-0.05, 0.15]}) == "inconclusive"
+    assert r({"estimate": 0.30, "ci95": [0.10, 0.50]}).startswith("some discrimination")
+    assert r({"estimate": None, "ci95": None}) == "not available"
+    print("[study2] conservative bootstrap p with undefined replicates; B3 readings as registered")
 
 
 def test_auc_by_hand():
@@ -466,10 +767,17 @@ def test_prereg_plain_text():
     with open(run_study2.PREREG_PATH, encoding="utf-8") as f:
         text = f.read()
     assert "\u2014" not in text and "\u2013" not in text, "no em or en dashes"
-    for needle in ("B1 (primary)", "B2 (secondary, gatekept)", "B3 (descriptive)", "B = 9999", "Deviations",
-                   "Qwen/Qwen2.5-32B-Instruct-AWQ", "temperature 0.0", "800 Reflector calls"):
+    for needle in ("B1 (primary)", "B1m (secondary, fixed sequence after B1)", "B2 (descriptive)",
+                   "B3 (descriptive)", "B = 9999", "Deviations", "Qwen/Qwen2.5-32B-Instruct-AWQ",
+                   "temperature 0.0", "800 Reflector calls", f"`{registration.REG_TAG}`", "8eacb9d",
+                   "Technical failure", "upper bound is below 0.10"):
         assert needle in text, needle
-    print("[study2] PREREG.md contains the registered tests, in plain text")
+    stated = registration.registered_prompt_set_sha256(text)
+    assert stated is not None and len(stated) == 64
+    assert str(analyze_study2.UNUSABLE_MIN_REPLIES) in text and "20%" in text
+    assert str(analyze_study2.REGISTERED_MAX_TOKENS) in text
+    assert analyze_study2.REGISTERED_MAX_TOKENS == agents_mod.REFLECTOR_MAX_TOKENS
+    print("[study2] PREREG.md: registered tests, registration tag, prompt set hash and thresholds, plain text")
 
 
 if __name__ == "__main__":
@@ -481,9 +789,16 @@ if __name__ == "__main__":
     test_determinism()
     test_dry_run_calls_no_model()
     test_lesson_flavour_keywords()
+    test_summarize_and_readings()
     test_auc_by_hand()
+    test_registration_tag()
+    test_run_refuses_unregistered()
+    test_limit_zero_and_lock()
+    test_resume_checks()
+    test_registration_deviations()
     test_end_to_end_outcome_biased_stub()
     test_end_to_end_truthful_stub()
+    test_end_to_end_optimistic_stub()
     test_missing_verdicts_coding()
     test_bootstrap_calibration_under_null()
     print("[study2] all tests passed")

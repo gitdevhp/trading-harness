@@ -1,6 +1,14 @@
 # Step 0 and Stage 1 decision rules (gates)
 
-Written 2026-12-02, before any Step 0 output was produced.
+Written 2026-12-02, before any Step 0 output was produced. Edited on
+2026-12-05, still before any Step 0 output on campaign_2024 existed, in three
+places: (1) the stage1_pilot rule now names the pilot that run_stage1.sh
+JOB=determinism actually runs (the same HARNESS+DEBATER cell twice with
+prefix caching off), instead of a BASE cell that no Stage 1 job runs twice;
+(2) the power section gained definitions of how the measured noise of 0.6 and
+0.7 combine into the MDE (the rule text itself is unchanged); (3) the
+conventions below gained the run-selection line, which states how the 0.1
+rule applies to the later checks. No other rule changed.
 
 These rules were committed before any Step 0 output existed. They may not be
 edited after outputs exist. A change is allowed only as a dated, disclosed
@@ -27,6 +35,12 @@ Conventions used by every rule:
 - Runs: run1 (canonical asset order, label seed 0), run2 and run3 (shuffled,
   seeds 2 and 3). "2024 inference" means every statistic, table and test
   computed on campaign_2024.
+- Run selection: a run that 0.1 excludes is left out of the numbers of 0.4,
+  0.5, 0.5b and 0.7 (and 0.6 through its primary variant, and power through
+  0.6 and 0.7); "every run" in a rule below means every run 0.1 keeps. A run
+  that 0.1 keeps but flags stays in, and the check also shows its numbers
+  without that run. 0.2, 0.3 and 0.8 describe how the code and the servers
+  behaved in every run, and report every run.
 - A decision is one rebalance of one cell (run, universe, system). 2024 has
   11 per cell (February to December).
 - Units: weights and returns in percentage points (pp) of portfolio value.
@@ -174,7 +188,20 @@ about 12M, Study 2 about 3M, Study 3 about 24M, Study 4 about 43M.
 
 ## power
 
-Power, from the measured noise of 0.6 and 0.7.
+Power, from the measured noise of 0.6 and 0.7. Definitions (how the measured
+noise enters the MDE of a same-state paired mean with month clusters):
+- Primary: both components from 0.7's d12. sigma_e = the pooled within-month
+  SD of d12 (`sd_within_months`); sigma_month^2 = max(0,
+  sd_between_months^2 - mean over months m of sigma_e^2 / n_m), the variance
+  of the month means minus its sampling part.
+- If 0.7 has no between/within-month split: sigma_e = sigma_shadow and
+  sigma_month = 0.6's month component (the plan default 0.3 if 0.6 is
+  missing). d12's month variance then sits in sigma_e, where it averages
+  out, so this is a fallback, not a bound in either direction.
+- If 0.7 is missing: 0.6's path-level components of the H1-analog pair
+  (path-level noise also contains the noise of states that have diverged).
+- Every other combination is reported alongside; only the primary one enters
+  the rule.
 
 > If the measured noise gives an MDE for H1 above 0.30 pp/month at 8 universes (408 decisions per arm, 21 month clusters, one-sided alpha 0.05, power 0.80), add the next 2 baskets in maximin order. This is decided before any held-out call.
 
@@ -191,7 +218,7 @@ BASE on 2024 (`run_monthly --systems baseline`, 18 cells).
 
 Prefix-caching pilot and concurrency.
 
-> Before any campaign that runs with --no-enable-prefix-caching, a 2-cell pilot (the same BASE cell twice, same asset order, same job, with --log_requests) must be bit-identical: identical request and reply hashes for every call, identical executed weights in decisions.jsonl, and identical daily NAV in results.json.
+> Before any campaign that runs with --no-enable-prefix-caching, a 2-cell pilot (the same cell run twice on one server in one job with prefix caching off, same asset order, with --log_requests; run_stage1.sh JOB=determinism runs it as A3 vs A4, a HARNESS+DEBATER cell (--systems intra) with B3 in between) must be bit-identical: identical request and reply hashes for every call, identical executed weights in decisions.jsonl, and identical daily NAV in results.json.
 > If the pilot is not bit-identical, do not start the campaign: take the 0.3 branch for identical-history divergence (a duplicate BASE cell in every study, its gap reported as the noise floor).
 > Concurrent serving is used only if one cell run alone and the same cell run alongside 3 others are bit-identical by the same test.
 > If prefix caching cannot be disabled, the HARNESS+MEMORY none and placebo shadows run in a separate open-loop job.

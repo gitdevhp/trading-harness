@@ -9,7 +9,18 @@ ConvictionHarness (research.common.harness_replay.ace_apply) on
 rounds[].allocations at the decision date, on the ace snapshot. Fees are
 charged from the logged pre-trade weights, so every round of a state starts
 from the same holdings. d12 = r(round 1) - r(round 2) in pp/month, and the
-same for every round pair.
+same for every round pair. Each state is held from its decision date to the
+engine's next decision date (the last one to the last trading day), taken from
+the engine calendar, not from the cell's next logged decision, so a cell that
+stopped early still gives one-month returns. Cells whose manifest status is
+not 'complete' are included (each logged state is a valid same-state
+measurement) and named in the notes and in the outcome.
+
+Runs follow the 0.1 verdicts (OUT/0.1_integrity.json, or --integrity PATH),
+as research.step0.ladder.select_runs applies them: a run 0.1 excludes leaves
+the pooled numbers (0.1 covers all 2024 inference, so it takes precedence over
+"every run" in the 0.7 rule); a run kept but flagged stays in, and
+sigma_shadow without it is shown alongside.
 
 sigma_shadow = SD (ddof 1) of d12 over all states pooled; the 0.7 rule of
 research/step0/gates.md adds 2 staggered streams if it exceeds 1.4 pp/month.
@@ -22,6 +33,7 @@ import collections
 import itertools
 import math
 import os
+import types
 
 import numpy as np
 
@@ -59,7 +71,11 @@ def cell_states(cell, notes):
         return [], None
     start, end = C.cell_window(cell, loaded)
     days = u.common_trading_days(start, end)
-    dates = [d["date"] for d in decs]
+    calendar = C.decision_dates_from_days(days)
+    status = (loaded.get("manifest") or {}).get("status")
+    if status != "complete":
+        notes.append(f"{cell.run}/{cell.universe}/{cell.sysdir}: manifest status {status!r} "
+                     f"({len(decs)} of {len(calendar)} decisions logged); its states are included")
     replay_err = 0.0
     rows = []
     for i, d in enumerate(decs):
@@ -67,7 +83,10 @@ def cell_states(cell, notes):
         if len(rounds) < 2:
             continue
         d0 = d["date"]
-        d1 = dates[i + 1] if i + 1 < len(dates) else days[-1]
+        if d0 not in calendar:
+            notes.append(f"{cell.run}/{cell.universe}/{cell.sysdir}: {d0} is not an engine decision date; skipped")
+            continue
+        d1 = C.next_date(calendar, d0) or days[-1]
         if d1 == d0:
             continue
         rets = C.period_returns(u, d0, d1)
@@ -83,14 +102,22 @@ def cell_states(cell, notes):
                 replay_err = max(replay_err, C.l1_pp(again, harnessed))
             r_pp[int(rd.get("round") or len(r_pp) + 1)] = 100.0 * C.net_return(harnessed, pre, rets)
         rows.append({"run": cell.run, "universe": cell.universe, "sysdir": cell.sysdir, "date": d0, "next": d1,
-                     "month": d0[:7], "n_rounds": len(rounds), "r": r_pp, "harnessed_logged": logged})
+                     "month": d0[:7], "n_rounds": len(rounds), "r": r_pp, "harnessed_logged": logged,
+                     "cell_complete": status == "complete"})
     return rows, replay_err
 
 
 def pair_stats(rows, a, b):
-    d = [row["r"][a] - row["r"][b] for row in rows if a in row["r"] and b in row["r"]]
-    months = [row["month"] for row in rows if a in row["r"] and b in row["r"]]
-    out = {"pair": f"{a}-{b}", "n": len(d), "mean": float(np.mean(d)) if d else None, "sd": _sd(d),
+    """d = r(round a) - r(round b) over the states that have both rounds. A
+    non-finite d (a missing price) is dropped and counted in
+    n_dropped_nonfinite: research.common.stats refuses non-finite values."""
+    both = [row for row in rows if a in row["r"] and b in row["r"]]
+    d_all = [row["r"][a] - row["r"][b] for row in both]
+    keep = [math.isfinite(x) for x in d_all]
+    d = [x for x, k in zip(d_all, keep) if k]
+    months = [row["month"] for row, k in zip(both, keep) if k]
+    out = {"pair": f"{a}-{b}", "n": len(d), "n_dropped_nonfinite": len(d_all) - len(d),
+           "mean": float(np.mean(d)) if d else None, "sd": _sd(d),
            "mean_abs": float(np.mean(np.abs(d))) if d else None,
            "share_zero": float(np.mean(np.abs(np.asarray(d)) < 1e-9)) if d else None}
     return out, d, months
@@ -113,15 +140,40 @@ def month_summary(d, months):
     return out
 
 
-def analyse(campaign_dir):
-    campaign_dir = os.path.abspath(campaign_dir)
+def collect_states(campaign_dir):
+    """(rows, notes, replay errors) for every listed cell of every run."""
     rows, notes, replay = [], [], {}
-    cells = list_cells_safe(campaign_dir, notes, sysdirs=SYSDIRS)
+    cells = list_cells_safe(os.path.abspath(campaign_dir), notes, sysdirs=SYSDIRS)
     for cell in cells:
         r, err = cell_states(cell, notes)
         rows += r
         if err is not None:
             replay[f"{cell.run}/{cell.universe}/{cell.sysdir}"] = err
+    return rows, notes, replay
+
+
+def run_selection(campaign_dir, out_dir, integrity=None):
+    """gates.md 0.1 applied to this check (research.step0.ladder.select_runs)."""
+    from research.step0 import ladder as L
+    runs = C.list_runs(campaign_dir)
+    info = {}
+    for r in runs:
+        try:
+            info[r] = C.read_run(os.path.join(campaign_dir, r))
+        except Exception:  # noqa: BLE001  an unreadable run dir: no patch information
+            info[r] = {}
+    return L.select_runs(types.SimpleNamespace(runs=runs, run_info=info), out_dir, integrity=integrity)
+
+
+def analyse(campaign_dir, runs=None, collected=None):
+    """Statistics over the states of the given runs (None: every run).
+    collected: the output of collect_states, to reuse it for several run sets."""
+    campaign_dir = os.path.abspath(campaign_dir)
+    rows, notes, replay = collected if collected is not None else collect_states(campaign_dir)
+    if runs is not None:
+        keep = set(runs)
+        rows = [r for r in rows if r["run"] in keep]
+        replay = {k: v for k, v in replay.items() if k.split("/")[0] in keep}
     max_round = max((max(row["r"]) for row in rows), default=0)
     pairs = {}
     for a, b in itertools.combinations(range(1, max_round + 1), 2):
@@ -148,16 +200,50 @@ def analyse(campaign_dir):
 def decide(res):
     sig = res["sigma_shadow"]
     outcome = {"sigma_shadow_pp": sig, "n_states": res["n_d12"], "threshold_pp": THRESHOLD_PP}
+    inc = sorted({f"{r['run']}/{r['universe']}/{r['sysdir']}" for r in res.get("states") or []
+                  if not r.get("cell_complete", True)})
+    if inc:
+        outcome["states_from_incomplete_cells"] = sum(1 for r in res["states"] if not r.get("cell_complete", True))
+        outcome["incomplete_cells"] = inc
     if sig is None:
         skipped = len(res.get("notes") or [])
         return outcome, ("not applicable: fewer than 2 states with two harnessed round proposals "
                          f"({res['n_d12']} found)" + (f"; {skipped} cell(s) could not be read (see notes)"
                                                      if skipped else ""))
+    extra = (f" ({outcome['states_from_incomplete_cells']} of these states come from {len(inc)} cell(s) whose "
+             f"manifest is not 'complete': {', '.join(inc[:3])}{' ...' if len(inc) > 3 else ''})" if inc else "")
     if sig > THRESHOLD_PP:
-        return outcome, (f"sigma_shadow = {sig:.2f} pp/month > 1.4 over {res['n_d12']} states: add 2 staggered "
-                         f"streams (starting Mar 2025 and Jul 2025) for BASE, MEM and SAGE in the held-out study.")
-    return outcome, (f"sigma_shadow = {sig:.2f} pp/month <= 1.4 over {res['n_d12']} states: keep the 3 planned "
-                     f"streams.")
+        return outcome, (f"sigma_shadow = {sig:.2f} pp/month > 1.4 over {res['n_d12']} states{extra}: add 2 "
+                         f"staggered streams (starting Mar 2025 and Jul 2025) for BASE, MEM and SAGE in the "
+                         f"held-out study.")
+    return outcome, (f"sigma_shadow = {sig:.2f} pp/month <= 1.4 over {res['n_d12']} states{extra}: keep the 3 "
+                     f"planned streams.")
+
+
+def run(campaign_dir, out_dir, integrity=None):
+    """(results, outcome, decision) with the 0.1 run selection applied."""
+    sel = run_selection(campaign_dir, out_dir, integrity)
+    collected = collect_states(campaign_dir)
+    res = analyse(campaign_dir, sel["primary"], collected)
+    outcome, decision = decide(res)
+    outcome["runs"] = list(sel["primary"])
+    res["run_selection"] = sel
+    if sel["excluded"]:
+        decision = (f"0.1 excludes {', '.join(sel['excluded'])}, so its states are left out. " + decision)
+    if sel["alongside"]:
+        alt = analyse(campaign_dir, sel["alongside"], collected)
+        a_outcome, a_decision = decide(alt)
+        sig, a_sig = outcome["sigma_shadow_pp"], a_outcome["sigma_shadow_pp"]
+        differ = (sig is None) != (a_sig is None) or (
+            sig is not None and (sig > THRESHOLD_PP) != (a_sig > THRESHOLD_PP))
+        outcome["alongside"] = {"runs": list(sel["alongside"]), "without": list(sel["flagged"]),
+                                "sigma_shadow_pp": a_sig, "n_states": a_outcome["n_states"],
+                                "decision": a_decision, "decisions_differ": bool(differ)}
+        label = f"without {', '.join(sel['flagged'])} (runs {', '.join(sel['alongside'])}, as gates.md 0.1 requires)"
+        decision += (f" Alongside, {label}: sigma_shadow = "
+                     + (f"{a_sig:.2f}" if a_sig is not None else "not available")
+                     + (", and the decision DIFFERS: " + a_decision if differ else ", the same decision."))
+    return res, outcome, decision
 
 
 def markdown(res):
@@ -190,10 +276,18 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--campaign", required=True)
     parser.add_argument("--out", required=True)
+    parser.add_argument("--integrity", default=None,
+                        help="0.1_integrity.json with the run verdicts (default OUT/0.1_integrity.json)")
     args = parser.parse_args(argv)
-    res = analyse(args.campaign)
-    outcome, decision = decide(res)
-    write_check(args.out, CHECK_ID, TITLE, outcome, decision, res, markdown(res))
+    res, outcome, decision = run(args.campaign, args.out, args.integrity)
+    lines = markdown(res)
+    lines.insert(0, f"Runs: {', '.join(outcome['runs']) or 'none'} ({res['run_selection']['source']}: "
+                    f"{res['run_selection']['note']}).")
+    alt = outcome.get("alongside")
+    if alt:
+        lines.insert(1, f"Alongside, without {', '.join(alt['without'])}: sigma_shadow "
+                        f"{fnum(alt['sigma_shadow_pp'], 2)} pp/month over {alt['n_states']} states.")
+    write_check(args.out, CHECK_ID, TITLE, outcome, decision, res, lines)
     print(f"[{CHECK_ID}] {decision}")
 
 

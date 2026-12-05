@@ -15,7 +15,15 @@ manifest's started_utc / finished_utc; tokens per hour by system and by job;
 with --sacct FILE (output of sacct -j <jobs> --format=JobID,Elapsed,Start,End,
 plain or --parsable2), tokens per GPU-hour per job (GPU count from the run's
 ENV_<job>.txt). The job plan gives the 24-hour jobs each budget block of the
-plan needs at the measured rate.
+plan needs at the rate the 0.8 rule names: tokens per hour of LLM time (ace
+tokens over the ace cells' manifest hours; a campaign job serves one cell at a
+time, so a cell-hour is a job-hour). With --sacct, a second plan at the sacct
+rate is reported alongside as a conservative bound: sacct elapsed time also
+covers vLLM startup and the ReAct cells, whose tokens are not recorded, so
+that rate is biased low. Its jobs are tokens / (rate per GPU-hour x GPUs per
+job x 24). The 2024 rate was measured with the campaign's server settings
+(prefix caching as the campaign ran it); runs with --no-enable-prefix-caching
+can be slower, so re-measure from the Stage 1 jobs before relying on the plan.
 Writes OUT/0.8_protocol_cost.json and OUT/0.8_protocol_cost.md.
 """
 import argparse
@@ -90,9 +98,12 @@ def lag_effect(campaign_dir):
             uni = C.make_universe(tickers, frames, info_lag=lag)
             assets = list(uni.anon_universe)
             closes = C.close_matrix(uni, start, end)
-            ew = C.simulate_nav(closes, lambda d, s: C.equal_weight(assets), capital)
+            # universe=uni: at lag 1 the policy's state (the portfolio value the harness is given) is
+            # valued at the info date's closes, exactly as engine_monthly does; execution stays at t's close
+            ew = C.simulate_nav(closes, lambda d, s: C.equal_weight(assets), capital, universe=uni)
             hew = C.simulate_nav(closes, lambda d, s, uni=uni: ace_apply(uni, C.equal_weight(assets), d,
-                                                                       s["portfolio_value"]), capital)
+                                                                       s["portfolio_value"]), capital,
+                                 universe=uni)
             row[f"EW_lag{lag}"] = nav_metrics(ew)
             row[f"HEW_lag{lag}"] = nav_metrics(hew)
         for s in ("EW", "HEW"):
@@ -230,27 +241,34 @@ def throughput(campaign_dir, sacct_path=None):
                          completion_per_gpu_hour=j["completion"] / gh)
         job_tab[job] = entry
     rate = _rate(rows, "total")
-    rate_source = "ace cells' manifest start/finish times (LLM time of ace cells only)"
-    gpu_rates = [v["tokens_per_gpu_hour"] for v in job_tab.values() if v.get("tokens_per_gpu_hour")]
-    if gpu_rates:
-        tot = sum(v["total"] for v in job_tab.values() if v.get("gpu_hours"))
-        gh = sum(v["gpu_hours"] for v in job_tab.values() if v.get("gpu_hours"))
-        rate_gpu = tot / gh
-    else:
-        rate_gpu = None
-    plan_rate = rate_gpu or rate
-    plan = {}
-    if plan_rate:
+    rate_source = "ace tokens per hour of LLM time (token sidecars; manifest start/finish times of the ace cells)"
+    gpu_jobs = [v for v in job_tab.values() if v.get("gpu_hours")]
+    rate_gpu = (sum(v["total"] for v in gpu_jobs) / sum(v["gpu_hours"] for v in gpu_jobs)) if gpu_jobs else None
+    gpus_per_job = (collections.Counter(v["gpus"] for v in gpu_jobs).most_common(1)[0][0] if gpu_jobs
+                    else collections.Counter(v["gpus"] for v in job_tab.values()).most_common(1)[0][0]
+                    if job_tab else 1)
+    plan, plan_sacct = {}, {}
+    if rate:
         for block, tokens in BUDGET_TOKENS.items():
-            hours = tokens / plan_rate
+            hours = tokens / rate
             plan[block] = {"tokens": tokens, "hours": hours, "jobs_24h": math.ceil(hours / JOB_HOURS)}
+    if rate_gpu:
+        for block, tokens in BUDGET_TOKENS.items():
+            gpu_hours = tokens / rate_gpu
+            plan_sacct[block] = {"tokens": tokens, "gpu_hours": gpu_hours, "gpus_per_job": gpus_per_job,
+                                 "jobs_24h": math.ceil(gpu_hours / (gpus_per_job * JOB_HOURS))}
     return {"cells": rows, "by_system": sys_tab, "by_job": job_tab, "tokens_per_hour": rate,
             "completion_per_hour": _rate(rows, "completion"), "tokens_per_gpu_hour": rate_gpu,
-            "plan_rate": plan_rate, "plan_rate_source": ("sacct GPU-hours (ace tokens only: a lower bound)"
-                                                         if rate_gpu else rate_source if rate else None),
-            "plan": plan, "sacct": sacct_path, "sacct_error": sacct_error,
-            "problems": problems,
-            "note": "ReAct cells (QWEN, REACT, HARNESS) record no token counts; their GPU time is not in these rates."}
+            "gpus_per_job": gpus_per_job, "plan_rate": rate, "plan_rate_source": rate_source if rate else None,
+            "plan": plan, "plan_sacct": plan_sacct,
+            "plan_sacct_source": ("sacct elapsed x GPUs per job, ace tokens only: a conservative bound (the elapsed "
+                                  "time also covers vLLM startup and the ReAct cells)") if rate_gpu else None,
+            "sacct": sacct_path, "sacct_error": sacct_error, "problems": problems,
+            "note": "ReAct cells (QWEN, REACT, HARNESS) record no token counts; their GPU time is not in these rates.",
+            "prefix_caching_note": ("The 2024 throughput was measured with the campaign's server settings (prefix "
+                                    "caching as the campaign ran it). If 0.3 moves new runs to "
+                                    "--no-enable-prefix-caching, the rate can be lower: re-measure it from the "
+                                    "Stage 1 jobs before relying on the plan.")}
 
 
 # ---------------------------------------------------------------------------
@@ -264,6 +282,8 @@ def decide(lag, thr):
     outcome = {"lag_effect_pp": eff, "mean_HEW_lag_effect_pp": float(np.mean(hew)) if hew else None,
                "tokens_per_hour": thr["tokens_per_hour"], "tokens_per_gpu_hour": thr["tokens_per_gpu_hour"],
                "jobs_24h": {b: p["jobs_24h"] for b, p in thr["plan"].items()}}
+    if thr.get("plan_sacct"):
+        outcome["jobs_24h_sacct_bound"] = {b: p["jobs_24h"] for b, p in thr["plan_sacct"].items()}
     parts = []
     if hew:
         parts.append(f"Lag effect (lag 1 minus lag 0, 2024 total return): H(EW) mean {np.mean(hew):+.2f} pp "
@@ -273,7 +293,17 @@ def decide(lag, thr):
         parts.append("Lag effect not computed: no ace price snapshot for any universe")
     if thr["plan"]:
         plan = ", ".join(f"{b} {p['tokens'] / 1e6:.0f}M = {p['jobs_24h']} job(s)" for b, p in thr["plan"].items())
-        parts.append(f"job plan at {thr['plan_rate'] / 1e6:.2f}M tokens/hour ({thr['plan_rate_source']}): {plan}")
+        parts.append(f"job plan at {thr['plan_rate'] / 1e6:.2f}M tokens per hour of LLM time: {plan}")
+        if thr.get("plan_sacct"):
+            bound = ", ".join(f"{b} {p['jobs_24h']}" for b, p in thr["plan_sacct"].items())
+            parts.append(f"conservative bound at the sacct rate ({thr['tokens_per_gpu_hour'] / 1e6:.2f}M tokens per "
+                         f"GPU-hour, {thr['gpus_per_job']} GPU(s) per job): {bound} job(s)")
+        parts.append("the rate was measured with the campaign's prefix-caching setting; re-measure if new runs "
+                     "change it")
+    elif thr.get("plan_sacct"):
+        bound = ", ".join(f"{b} {p['jobs_24h']}" for b, p in thr["plan_sacct"].items())
+        parts.append(f"job plan not set: no ace cell has usable start/finish times (the rule's rate); the sacct "
+                     f"rate alone gives a conservative bound of {bound} job(s)")
     else:
         parts.append("job plan not set: no cell has usable start/finish times or token counts")
     return outcome, "; ".join(parts) + "."
@@ -311,16 +341,19 @@ def markdown(lag, thr):
                      fnum((v.get("tokens_per_gpu_hour") or 0) / 1e3, 1) if v.get("tokens_per_gpu_hour") else "-"])
     lines += md_table(["job", "runs", "ace cells", "tokens (M)", "cell hours", "span hours", "sacct hours", "GPUs",
                        "k tokens/GPU-h"], rows)
-    if thr["plan"]:
-        lines += ["", "Job plan (24-hour jobs at the measured rate):", ""]
-        lines += md_table(["block", "tokens (M)", "hours", "jobs"],
-                          [[b, fnum(p["tokens"] / 1e6, 0), fnum(p["hours"], 1), p["jobs_24h"]]
-                           for b, p in thr["plan"].items()])
+    if thr["plan"] or thr.get("plan_sacct"):
+        lines += ["", "Job plan (24-hour jobs; primary: tokens per hour of LLM time; bound: sacct rate):", ""]
+        ps = thr.get("plan_sacct") or {}
+        lines += md_table(["block", "tokens (M)", "LLM hours", "jobs", "sacct GPU-hours", "jobs (sacct bound)"],
+                          [[b, fnum(t / 1e6, 0), fnum((thr["plan"].get(b) or {}).get("hours"), 1),
+                            (thr["plan"].get(b) or {}).get("jobs_24h", "-"), fnum((ps.get(b) or {}).get("gpu_hours"), 1),
+                            (ps.get(b) or {}).get("jobs_24h", "-")] for b, t in BUDGET_TOKENS.items()])
     if thr.get("sacct_error"):
         lines.append(f"- sacct: {thr['sacct_error']}")
     for p in thr.get("problems", [])[:5]:
         lines.append(f"- {p}")
     lines.append(f"- {thr['note']}")
+    lines.append(f"- {thr['prefix_caching_note']}")
     return lines
 
 

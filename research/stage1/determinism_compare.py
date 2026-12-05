@@ -41,9 +41,12 @@ date whose executed weights differ is reported, with both final NAVs.
 (FILE with .json). --append adds a section to an existing report instead of
 replacing it.
 
-pilot-summary appends the prefix-caching pilot verdict (pilot_summary(): the
-rule is in its docstring) to a report built from the pairs "A1 vs A2" (on),
-"A3 vs A4" (off), "A1 vs A3" and "B1 vs B3" (run_stage1.sh JOB=determinism).
+pilot-summary appends the outcome of gate stage1_pilot (research/step0/gates.md,
+quoted in the report; pilot_summary()) to a report built from the pairs
+"A1 vs A2" (on), "A3 vs A4" (off), "A1 vs A3" and "B1 vs B3" (run_stage1.sh
+JOB=determinism). Only A3 vs A4 enters the gate; the other pairs are
+information only. The pilot does not choose the caching setting for new runs:
+gate 0.3_determinism does.
 
 derive-snapshot (derive_snapshot(), used by run_stage1.sh) builds the price
 files of a shorter backtest window from the full-year snapshot without
@@ -356,11 +359,36 @@ def derive_snapshot(src_dir, dst_dir, tickers, start, end, source="ace", full_st
 # Pilot summary (run_stage1.sh JOB=determinism)
 # ---------------------------------------------------------------------------
 
-PILOT_NOTE = ("The same-history pairs are HARNESS+DEBATER (intra) cells, as the Stage 1 job specifies; "
-              "research/step0/gates.md (stage1_pilot) names the same BASE cell twice, so the gate is read here "
-              "on intra cells, which send Solver and critic requests.")
+GATES_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "step0", "gates.md")
+PILOT_GATE_ID = "stage1_pilot"
+PILOT_NOTE = ("Only A3 vs A4 (the same HARNESS+DEBATER cell twice on one server with prefix caching off, B3 in "
+              "between) enters the stage1_pilot rule. A1 vs A2, A1 vs A3 and B1 vs B3 are information only: no "
+              "rule uses them. This pilot does not choose the caching setting: gate 0.3_determinism decides "
+              "whether new runs use --no-enable-prefix-caching, and stage1_pilot is the precondition for any "
+              "campaign that does. The concurrency part of stage1_pilot (one cell alone vs alongside 3 others) is "
+              "not run by this job, so by that rule concurrent serving is not used.")
 # Pair labels run_stage1.sh uses; the summary looks results up by these prefixes.
 PILOT_ON, PILOT_OFF, PILOT_ON_OFF, PILOT_MEMORY = "A1 vs A2", "A3 vs A4", "A1 vs A3", "B1 vs B3"
+# pilot_summary codes (research/step0/divergence.py maps them too) -> the gate's outcome
+PILOT_GATE = {"off_only": "pass", "both": "pass", "off_alone": "pass", "fails": "fail", "incomplete": "incomplete"}
+
+
+def gate_rule(gate_id=PILOT_GATE_ID, path=GATES_PATH):
+    """The rule of gate_id as registered in research/step0/gates.md: the
+    quoted lines ('>') under the heading '## <gate_id>'. None when the file or
+    the heading is missing."""
+    if not os.path.exists(path):
+        return None
+    lines, inside = [], False
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            line = line.rstrip("\n")
+            if line.startswith("#"):
+                inside = line.strip() == f"## {gate_id}"
+                continue
+            if inside and line.startswith(">"):
+                lines.append(line[1:].strip())
+    return "\n".join(lines) if lines else None
 
 
 def bit_identical(result):
@@ -375,61 +403,71 @@ def bit_identical(result):
 
 
 def pilot_summary(results):
-    """(code, lines) for the prefix-caching pilot, from the per-pair results.
+    """(code, lines) for the stage1_pilot gate, from the per-pair results.
 
-    Rule (fixed before any pilot log exists; plan section 3, Step 0.3, and
-    research/step0/gates.md, stage1_pilot):
-      * the pilot passes under a setting when its same-history pair is
-        bit-identical (bit_identical: request and reply hashes, executed
-        weights, daily NAV): A1 vs A2 for prefix caching on, A3 vs A4 for off;
-      * off passes, on does not: serve new runs with prefix caching off;
-      * both pass: same-history reruns reproduce under both settings;
-      * off does not pass: the bit-identical pilot fails; per Step 0.3 add a
-        duplicate BASE cell to every study and report its gap as the noise floor.
-    A1 vs A3 says whether the setting changes the replies at all on this
-    request sequence (B1 vs B3 the same for the memory cell); neither changes
-    the rule."""
+    The gate (research/step0/gates.md, stage1_pilot, registered before any
+    pilot log exists) reads one pair: A3 vs A4, the same cell run twice on one
+    server with prefix caching off. It passes when that pair is bit-identical
+    (bit_identical: identical request and reply hashes for every call,
+    identical executed weights, identical daily NAV):
+      * passes: a campaign may run with --no-enable-prefix-caching;
+      * fails: do not start that campaign; take the 0.3 branch for
+        identical-history divergence (a duplicate BASE cell in every study,
+        its gap reported as the noise floor);
+      * A3 vs A4 missing: incomplete.
+    The code also names what the information-only pair A1 vs A2 showed
+    (off_only: it is not bit-identical; both: it is; off_alone: it is
+    missing), so research/step0/divergence.py can map it; PILOT_GATE gives the
+    gate outcome of each code. Nothing here picks the caching setting for new
+    runs: that is gate 0.3_determinism."""
     def find(prefix):
         hits = [r for r in results if str(r.get("label") or "").startswith(prefix)]
         return hits[-1] if hits else None
 
     on, off, on_off, mem = find(PILOT_ON), find(PILOT_OFF), find(PILOT_ON_OFF), find(PILOT_MEMORY)
     lines = []
-    for name, r in (("prefix caching on, same history (A1 vs A2)", on),
-                    ("prefix caching off, same history (A3 vs A4)", off),
-                    ("on vs off, intra cell (A1 vs A3)", on_off),
-                    ("on vs off, memory cell (B1 vs B3)", mem)):
+    for name, r in (("the gate's pair: prefix caching off, same history (A3 vs A4)", off),
+                    ("information only: prefix caching on, same history (A1 vs A2)", on),
+                    ("information only: on vs off, intra cell (A1 vs A3)", on_off),
+                    ("information only: on vs off, memory cell (B1 vs B3)", mem)):
         lines.append(f"- {name}: {r['verdict'] if r else 'not run'}"
                      + (f" (bit-identical: {'yes' if bit_identical(r) else 'no'})" if r else ""))
-    if on is None or off is None:
-        return "incomplete", ["Pilot INCOMPLETE: A1 vs A2 and A3 vs A4 are both needed."] + lines
-    on_ok, off_ok = bit_identical(on), bit_identical(off)
-    if off_ok and not on_ok:
-        code, head = "off_only", ("Pilot PASSES with prefix caching OFF only: identical request histories reproduce "
-                                  "bit for bit with caching off and not with caching on. Rule: serve new runs with "
-                                  "prefix caching off.")
-    elif off_ok and on_ok:
-        code, head = "both", ("Pilot PASSES under both settings: identical request histories reproduce bit for bit "
-                              "with prefix caching on and off.")
+    if off is None:
+        return "incomplete", ["stage1_pilot INCOMPLETE: A3 vs A4 (prefix caching off) has not been compared."] + lines
+    if bit_identical(off):
+        code = "off_alone" if on is None else ("both" if bit_identical(on) else "off_only")
+        head = ("stage1_pilot PASSES: A3 vs A4 (prefix caching off) is bit-identical, so a campaign may run with "
+                "--no-enable-prefix-caching. Whether new runs use it is decided by gate 0.3_determinism.")
     else:
-        code, head = "fails", ("Pilot FAILS: with prefix caching off, identical request histories do not reproduce "
-                               "bit for bit. Rule (Step 0.3): add a duplicate BASE cell to every study and report "
-                               "its gap as the noise floor.")
+        code = "fails"
+        head = ("stage1_pilot FAILS: A3 vs A4 (prefix caching off) is not bit-identical. Do not start a campaign "
+                "with --no-enable-prefix-caching; take the 0.3 branch for identical-history divergence (a duplicate "
+                "BASE cell in every study, its gap reported as the noise floor).")
     return code, [head] + lines
 
 
 def write_pilot_summary(report_md):
     """Append the pilot summary to report_md, reading the pair results from
-    its JSON twin; also writes <report>_summary.json."""
+    its JSON twin; also writes <report>_summary.json (code, gate, lines, the
+    quoted rule and the SHA-256 of the gates.md it was read from)."""
+    import hashlib
     json_path = os.path.splitext(report_md)[0] + ".json"
     with open(json_path) as f:
         results = json.load(f)
     code, lines = pilot_summary(results)
+    rule = gate_rule()
+    gates_sha = None
+    if os.path.exists(GATES_PATH):
+        with open(GATES_PATH, "rb") as f:
+            gates_sha = hashlib.sha256(f.read()).hexdigest()
+    quoted = "\n".join("> " + ln for ln in rule.split("\n")) if rule else \
+        f"> (rule {PILOT_GATE_ID} not found in {GATES_PATH})"
     with open(report_md, "a") as f:
-        f.write("## Pilot summary\n\nThe rule is in research/stage1/determinism_compare.py (pilot_summary). "
-                + PILOT_NOTE + "\n\n" + "\n".join(lines) + "\n")
+        f.write(f"## Pilot summary (gate {PILOT_GATE_ID})\n\nThe rule as registered in research/step0/gates.md "
+                f"(sha256 {gates_sha}):\n\n{quoted}\n\n{PILOT_NOTE}\n\n" + "\n".join(lines) + "\n")
     with open(os.path.splitext(report_md)[0] + "_summary.json", "w") as f:
-        json.dump({"code": code, "lines": lines, "note": PILOT_NOTE}, f, indent=2)
+        json.dump({"code": code, "gate": PILOT_GATE[code], "lines": lines, "note": PILOT_NOTE, "rule": rule,
+                   "gates_path": GATES_PATH, "gates_sha256": gates_sha}, f, indent=2)
     return code, lines
 
 

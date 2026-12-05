@@ -2,6 +2,7 @@
 
     python3 -m research.stage1.shadows --stage1 OUT_ROOT --out OUT_ROOT/shadows
         [--runs run1 run2 run3] [--universes mag7 ...] [--price_cache DIR] [--limit K]
+        [--prefix_caching on|off] [--vllm_log_prefix_caching VALUE]
 
 Input: the logged rerun cells OUT_ROOT/<run>/<universe>/memlog/ (run_stage1.sh
 JOB=memlog), whose decisions.jsonl records carry playbook_snapshot, the exact
@@ -45,14 +46,23 @@ snapshot dated after the decision is never used: only records whose date
 equals the decision date qualify. If no donor has a bullet that fits, the
 first bullet of the first donor with a same-date snapshot is used and the row
 says length_ok=false; with no same-date donor at all the placebo is
-unavailable for that decision.
+unavailable for that decision. A later donor (donor_rank > 1) and an
+over-length placebo are construction deviations from the specified placebo
+(next universe, at most the real length): analyze_shadows keeps them out of
+its primary set and reports them only in a sensitivity row.
+
+Serving: --prefix_caching (what the job asked vLLM for; run_stage1.sh passes
+PREFIX_CACHING) and --vllm_log_prefix_caching (the enable_prefix_caching
+value the vLLM startup log reported) are recorded in OUT/manifest.json. A
+resume whose --prefix_caching differs from an earlier session's is refused:
+the rows of one output directory come from one serving setting.
 
 Outputs (resumable: rows already written are skipped, after checking their
 memory text hash is unchanged; an incomplete last line is dropped):
   OUT/<run>/<universe>.jsonl            one row per (decision, variant)
   OUT/<run>/<universe>_requests.jsonl   llm_client request log of the shadow calls (appended per session)
   OUT/<run>/<universe>.cell.json        what the rows were built from (paths, hashes, checks)
-  OUT/manifest.json                     sessions: git sha, host, model, args
+  OUT/manifest.json                     sessions: git sha, host, model, args, serving
 Row fields: run, universe, task_idx, date, next_date, month, variant, text_sha256,
 chars, n_bullets, empty_memory_line, placebo (rule, donor, donor_rank, donor_date,
 donor_chars, length_ok, real_chars), proposal, harnessed, turnover, net_return,
@@ -73,6 +83,7 @@ import re
 import subprocess
 import sys
 import time
+import uuid
 
 from ace_harness import accounting, llm_client
 from ace_harness import market as market_mod
@@ -541,10 +552,28 @@ def _write_manifest(out_dir, session):
     os.replace(tmp, path)
 
 
-def run(stage1, out_dir, runs=None, universes=None, price_cache=None, limit=None, log=print):
+def check_serving(out_dir, prefix_caching):
+    """Refuse to add rows to out_dir under a prefix-caching setting other than
+    the one an earlier session recorded (unknown settings are not compared)."""
+    path = os.path.join(out_dir, "manifest.json")
+    if prefix_caching is None or not os.path.exists(path):
+        return
+    with open(path) as f:
+        sessions = json.load(f).get("sessions", [])
+    seen = {(s.get("serving") or {}).get("prefix_caching") for s in sessions} - {None}
+    if seen and seen != {prefix_caching}:
+        raise ValueError(f"{out_dir} holds rows served with prefix caching {sorted(seen)}; this session asks for "
+                         f"{prefix_caching}. Use a new --out")
+
+
+def run(stage1, out_dir, runs=None, universes=None, price_cache=None, limit=None, log=print,
+        prefix_caching=None, vllm_log_prefix_caching=None):
     stage1, out_dir = os.path.abspath(stage1), os.path.abspath(out_dir)
     cache_dir = os.path.abspath(price_cache or os.path.join(stage1, "price_cache"))
+    if prefix_caching not in (None, "on", "off"):
+        raise ValueError(f"prefix_caching must be on or off, not {prefix_caching!r}")
     os.makedirs(out_dir, exist_ok=True)
+    check_serving(out_dir, prefix_caching)
     cells = C.list_cells(stage1, sysdirs=(SYSDIR,))
     if not cells:
         raise FileNotFoundError(f"no {SYSDIR} cells under {stage1}")
@@ -552,11 +581,14 @@ def run(stage1, out_dir, runs=None, universes=None, price_cache=None, limit=None
     if not targets:
         raise FileNotFoundError(f"no {SYSDIR} cells under {stage1} for runs={runs} universes={universes}")
     status = _git("status", "--porcelain", "--untracked-files=no", "--ignore-submodules=all")
-    session = {"session_id": f"{_utc_now()}-{os.getpid()}", "status": "running", "started_utc": _utc_now(),
+    session = {"session_id": f"{_utc_now()}-{os.getpid()}-{uuid.uuid4().hex[:8]}", "status": "running",
+               "started_utc": _utc_now(),
                "git_sha": _git("rev-parse", "HEAD"), "git_dirty": bool(status) if status is not None else None,
                "host": platform.node(), "slurm_job_id": os.environ.get("SLURM_JOB_ID"), "argv": list(sys.argv),
                "stage1": stage1, "price_cache": cache_dir, "solver_model": llm_client.SOLVER_MODEL,
-               "llm_base_url": llm_client.API_BASE_URL, "temperature": 0.0, "limit": limit, "cells": []}
+               "llm_base_url": llm_client.API_BASE_URL, "temperature": 0.0, "limit": limit,
+               "serving": {"prefix_caching": prefix_caching, "vllm_log_prefix_caching": vllm_log_prefix_caching},
+               "cells": []}
     _write_manifest(out_dir, session)
     snaps = donor_snapshots(cells)
     budget = [int(limit)] if limit is not None else None
@@ -583,9 +615,14 @@ def main(argv=None):
     p.add_argument("--universes", nargs="+", default=None)
     p.add_argument("--price_cache", default=None, help="snapshot directory (default STAGE1/price_cache)")
     p.add_argument("--limit", type=int, default=None, help="at most K new Solver decisions in this invocation")
+    p.add_argument("--prefix_caching", choices=("on", "off"), default=None,
+                   help="the server's prefix-caching setting (recorded; a resume with another one is refused)")
+    p.add_argument("--vllm_log_prefix_caching", default=None,
+                   help="enable_prefix_caching as the vLLM startup log reported it (recorded)")
     args = p.parse_args(argv)
     session = run(args.stage1, args.out, runs=args.runs, universes=args.universes, price_cache=args.price_cache,
-                  limit=args.limit)
+                  limit=args.limit, prefix_caching=args.prefix_caching,
+                  vllm_log_prefix_caching=args.vllm_log_prefix_caching)
     n_rows = sum(c["new_rows"] for c in session["cells"])
     n_calls = sum(c["calls"] for c in session["cells"])
     print(f"[shadows] {session['status']}: {n_rows} new rows, {n_calls} LLM calls -> {os.path.abspath(args.out)}")

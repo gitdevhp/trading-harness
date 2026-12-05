@@ -177,6 +177,7 @@ def make_inter_task(universe, solver, debater, consolidator, memory, memory_path
             reflection = debater.post_task_reflect(
                 prev_date, realized_through, prev["targets"], prev["close_prices"], realized_prices,
                 playbook_text=decision_playbook, decision_screener_text=prev.get("screener"),
+                screener_asof=_info_date(universe, prev_date),
             )
             mem_log["reflection"] = _reflection_log(prev_date, reflection, realized_through)
             _apply_bullet_checks(memory, reflection.get("bullet_checks"))
@@ -231,6 +232,7 @@ def make_dual_timescale(universe, solver, debater, consolidator, memory, memory_
             reflection = debater.post_task_reflect(
                 prev_date, realized_through, prev["targets"], prev["close_prices"], realized_prices,
                 playbook_text=decision_playbook, decision_screener_text=prev.get("screener"),
+                screener_asof=_info_date(universe, prev_date),
             )
             mem_log["reflection"] = _reflection_log(prev_date, reflection, realized_through)
             _apply_bullet_checks(memory, reflection.get("bullet_checks"))
@@ -395,6 +397,7 @@ def make_dual_permanent(universe, solver, debater, consolidator, memory, memory_
             reflection = debater.post_task_reflect(
                 prev_date, realized_through, prev["targets"], prev["close_prices"], realized_prices,
                 playbook_text=decision_playbook, decision_screener_text=prev.get("screener"),
+                screener_asof=_info_date(universe, prev_date),
             )
             mem_log["reflection"] = _reflection_log(prev_date, reflection, realized_through)
             _apply_bullet_checks(memory, reflection.get("bullet_checks"))
@@ -584,6 +587,7 @@ def make_dual_permanent_adamo(universe, solver, debater, consolidator, memory, m
             reflection = debater.post_task_reflect(
                 prev_date, realized_through, prev["targets"], prev["close_prices"], realized_prices,
                 playbook_text=decision_playbook, decision_screener_text=prev.get("screener"),
+                screener_asof=_info_date(universe, prev_date),
             )
             mem_log["reflection"] = _reflection_log(prev_date, reflection, realized_through)
             _apply_bullet_checks(memory, reflection.get("bullet_checks"))
@@ -702,6 +706,7 @@ def make_autogover(universe, solver, debater, consolidator, memory, memory_path,
             reflection = debater.post_task_reflect(
                 prev_date, realized_through, prev["targets"], prev["close_prices"], realized_prices,
                 playbook_text=decision_playbook, decision_screener_text=prev.get("screener"),
+                screener_asof=_info_date(universe, prev_date),
             )
             mem_log["reflection"] = _reflection_log(prev_date, reflection, realized_through)
             _apply_bullet_checks(memory, reflection.get("bullet_checks"))

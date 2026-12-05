@@ -32,7 +32,7 @@ from research.stage1 import shadows as SH
 from research.stage1 import summarize_base as SB
 
 SCRIPT = os.path.join(C.REPO_ROOT, "run_stage1.sh")
-FIXTURE_SYSTEMS = ("harness", "memory", "memlog", "base", "debater")
+FIXTURE_SYSTEMS = ("harness", "memory", "memlog", "base", "debater", "debater_stop")
 _ASSETS_RE = re.compile(r"Assets: \[([^\]]*)\]")
 
 
@@ -260,7 +260,22 @@ def test_shadows_resume_and_limit(st, out, tmp):
     assert s2["status"] == "complete"
     assert strip(_rows(os.path.join(out2, "run3", "balanced15.jsonl"))) == \
         strip(_rows(os.path.join(out, "run3", "balanced15.jsonl")))
-    print("[shadows] resume (no new calls), partial last line redone identically, changed text refused, --limit")
+    # rows of one output directory come from one prefix-caching setting
+    out3 = os.path.join(tmp, "shadows_serving")
+    with stub_llm():
+        s3 = _quiet(SH.run, st, out3, runs=["run2"], universes=["mag7"], limit=1, prefix_caching="off",
+                    vllm_log_prefix_caching="False")
+        assert s3["serving"] == {"prefix_caching": "off", "vllm_log_prefix_caching": "False"}
+        try:
+            _quiet(SH.run, st, out3, runs=["run2"], universes=["mag7"], prefix_caching="on")
+            raise AssertionError("a resume under another prefix-caching setting must be refused")
+        except ValueError as exc:
+            assert "Use a new --out" in str(exc)
+        _quiet(SH.run, st, out3, runs=["run2"], universes=["mag7"], limit=1, prefix_caching="off")
+    man = json.load(open(os.path.join(out3, "manifest.json")))
+    assert [x["serving"]["prefix_caching"] for x in man["sessions"]] == ["off", "off"]
+    print("[shadows] resume (no new calls), partial last line redone identically, changed text refused, --limit, "
+          "one serving setting per output directory")
 
 
 def test_shadows_guards(st, tmp):
@@ -292,23 +307,56 @@ def test_shadows_guards(st, tmp):
     print("[shadows] guards: anon_map mismatch and missing playbook_snapshot are refused")
 
 
-def test_analyze_shadows(out):
+def test_analyze_shadows(out, tmp):
     res = _quiet(AS.main, [out, "--boot", "999"])
     assert res["n_complete"] == 66 and res["n_memory_decisions"] == 60 and res["n_first_decisions"] == 6
-    for e in AS.effects(AS.by_decision(AS.load_rows(out))):
+    effs = AS.effects(AS.by_decision(AS.load_rows(out)))
+    for e in effs:
         assert abs(e["presence"] + e["content"] - e["total"]) < 1e-9
         if e["first"]:
             assert e["content"] == 0.0
+    # primary set = the specified placebo: next universe in the rotation, same date, at most the real length
+    prim = [e for e in effs if not e["first"] and e["specified"]]
+    assert prim and all(e["placebo_rule"] == "same_date" and e["donor_rank"] == 1 and e["length_ok"] for e in prim)
+    others = [e for e in effs if not e["first"] and not e["specified"]]
+    assert all(e["placebo_rule"] == "over_length" or e["donor_rank"] > 1 for e in others)
+    assert res["n_primary_decisions"] == len(prim) and sum(res["outside_primary"].values()) == len(others)
+    pooled = res["pooled"]
+    assert pooled["total"]["n"] == len(prim) and pooled["total"]["p_two"] is not None
+    assert res["sensitivity"]["every_placebo"]["total"]["n"] == 60
+    assert res["sensitivity"]["reproduced"]["total"]["n"] == len(prim)
+    assert sum(b["total"]["n"] for b in res["by_universe"].values()) == len(prim)
+    assert sum(c["primary"] for c in res["by_cell"]) == len(prim) and len(res["by_cell"]) == 6
+    assert all(c["decisions"] == c["complete"] == 11 and c["first"] == 1 for c in res["by_cell"])
     assert res["reproduction"]["exact"]["rate"] == 1.0 and res["reproduction"]["requests_match_log"]["rate"] == 1.0
     assert res["reproduction"]["real_minus_logged_pp"]["max_abs"] < 1e-9
     assert res["first_decision"]["content_max_abs"] == 0.0 and res["first_decision"]["n_not_first_task"] == 0
-    pooled = res["pooled"]
-    assert pooled["total"]["n"] == 60 and pooled["total"]["n_clusters"] == 10 and pooled["total"]["p_two"] is not None
-    assert set(res["by_universe"]) == {"mag7", "balanced15"} and set(res["by_run"]) == {"run1", "run2", "run3"}
+    assert set(res["by_run"]) <= {"run1", "run2", "run3"} and res["dropped_last_lines"] == []
     md = open(os.path.join(out, "analysis.md")).read()
     assert "EXPLORATORY" in md and "presence" in md and "\u2014" not in md
+    assert "(primary set)" in md and "every placebo (later donors and over-length included)" in md
+    assert "## Decisions per cell" in md and "construction deviations" in md
+    assert res["serving"] == [{"prefix_caching": None, "vllm_log_prefix_caching": None}]
+    assert "Serving (shadows manifest.json): prefix caching not recorded" in md
     assert json.load(open(os.path.join(out, "analysis.json")))["n_complete"] == 66
-    print("[analyze_shadows] presence + content = total, reproduction 100%, markdown and JSON written")
+    # an unfinished last line is skipped and named; a bad line elsewhere stops the analysis
+    bad = os.path.join(tmp, "shadows_badline")
+    shutil.copytree(out, bad)
+    path = os.path.join(bad, "run2", "mag7.jsonl")
+    lines = open(path, encoding="utf-8").read().rstrip("\n").split("\n")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n" + lines[0][:40])
+    res2 = _quiet(AS.analyse, bad, B=99)
+    assert res2["dropped_last_lines"] == [path] and res2["n_complete"] == 66
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines[:5] + [lines[5][:40]] + lines[6:]) + "\n")
+    try:
+        AS.load_rows(bad)
+        raise AssertionError("a corrupt line in the middle of a rows file must stop the analysis")
+    except ValueError as exc:
+        assert "line 6" in str(exc)
+    print(f"[analyze_shadows] presence + content = total; primary set = specified placebo ({len(prim)} of 60), "
+          f"every placebo as sensitivity; reproduction 100%; strict rows reader")
 
 
 # ---------------------------------------------------------------------------
@@ -385,19 +433,31 @@ def test_determinism_synthetic(tmp):
     code = _quiet(DC.main, ["pilot-summary", report])
     assert code == "off_only"
     md = open(report).read()
-    assert md.count("## ") == 5 and "Pilot PASSES with prefix caching OFF only" in md
+    assert md.count("\n## ") == 5 and "stage1_pilot PASSES: A3 vs A4 (prefix caching off) is bit-identical" in md
     assert "bit-identical (hashes, executed weights, daily NAV) | yes" in md and "gates.md" in md
     assert "NONDETERMINISTIC" in md and "IDENTICAL" in md
+    # the report quotes the registered rule and picks no caching setting
+    rule = DC.gate_rule("stage1_pilot")
+    assert rule and "A3 vs A4" in rule and "> " + rule.split("\n")[0] in md
+    assert "Rule: serve" not in md and "decided by gate 0.3_determinism" in md and "information only" in md
+    summ = json.load(open(os.path.join(tmp, "det", "report_summary.json")))
+    assert summ["code"] == "off_only" and summ["gate"] == "pass" and summ["rule"] == rule and summ["gates_sha256"]
     same = {"n_decisions_a": 3, "n_decisions_b": 3, "n_executed_identical": 3, "nav_identical": True}
     ident = {"verdict_code": "identical", "verdict": "x", "decisions": same}
-    assert DC.pilot_summary([{**ident, "label": "A1 vs A2"},
-                             {"label": "A3 vs A4", "verdict_code": "nondeterministic", "verdict": "y",
-                              "decisions": same}])[0] == "fails"
+    nondet = {"verdict_code": "nondeterministic", "verdict": "y", "decisions": same}
+    assert DC.pilot_summary([{**ident, "label": "A1 vs A2"}, {**nondet, "label": "A3 vs A4"}])[0] == "fails"
     assert DC.pilot_summary([{**ident, "label": "A1 vs A2"}, {**ident, "label": "A3 vs A4"}])[0] == "both"
     assert DC.pilot_summary([{**ident, "label": "A1 vs A2"},
                              {**ident, "label": "A3 vs A4", "decisions": dict(same, nav_identical=False)}])[0] \
         == "fails"
+    # only A3 vs A4 enters the gate: A1 vs A2 alone is incomplete, A3 vs A4 alone decides
+    assert DC.pilot_summary([{**ident, "label": "A1 vs A2"}])[0] == "incomplete"
+    assert DC.pilot_summary([{**ident, "label": "A3 vs A4"}])[0] == "off_alone"
+    assert DC.pilot_summary([{**nondet, "label": "A3 vs A4"}])[0] == "fails"
     assert DC.pilot_summary([])[0] == "incomplete"
+    assert {DC.PILOT_GATE[c] for c in ("off_only", "both", "off_alone")} == {"pass"}
+    head = DC.pilot_summary([{**nondet, "label": "A3 vs A4"}])[1][0]
+    assert "do not start a campaign" in head.lower() and "duplicate BASE cell" in head
     print("[determinism] identical / nondeterministic / inputs differ / prefix, decision dates, report, pilot rule")
 
 
@@ -405,7 +465,6 @@ def test_determinism_real_cells(fx, tmp):
     """derive-snapshot gives a shorter window from the same frames; two real
     intra backtests with request logs on it are IDENTICAL; a server that answers
     one repeated request differently gives NONDETERMINISTIC."""
-    from research.common.fixture import _run_ace_cell
     cache = os.path.join(tmp, "det_cache")
     shutil.copytree(os.path.join(fx, "price_cache"), cache)
     tickers = C.read_asset_order(os.path.join(fx, "run1"))["mag7"]
@@ -504,8 +563,23 @@ def test_compare_memlog(st, fx, tmp):
     res = CM.compare(st, fx2)
     assert res["verdict_code"] == "incomplete"
     assert next(r for r in res["rows"] if (r["run"], r["universe"]) == ("run3", "mag7"))["status"] == "no_campaign"
+    # a requested pair with no memlog directory is a row (missing), never silently left out
+    gone = os.path.join(tmp, "st_missing")
+    shutil.copytree(st, gone, ignore=shutil.ignore_patterns("base", "shadows*"))
+    shutil.rmtree(os.path.join(gone, "run2", "balanced15", "memlog"))
+    for args in ({"runs": ["run1", "run2", "run3"], "universes": ["mag7", "balanced15"]}, {}):
+        res = CM.compare(gone, fx, **args)
+        row = next(r for r in res["rows"] if (r["run"], r["universe"]) == ("run2", "balanced15"))
+        assert res["verdict_code"] == "incomplete" and row["status"] == "missing" and res["n_cells"] == 6, res
+        assert "1 missing" in res["verdict"] and "5 finished" in res["verdict"]
+    res = CM.compare(gone, fx, runs=["run2"], universes=["balanced15", "sp30"])
+    assert res["verdict_code"] == "no_data" and [r["status"] for r in res["rows"]] == ["missing", "missing"]
+    assert CM.expected_grid(st, fx) == [(r, u) for r in ("run1", "run2", "run3") for u in ("mag7", "balanced15")]
+    res = CM.compare(st, fx, runs=["run1", "run2", "run3", "run4"])  # a requested run with no files at all
+    assert res["verdict_code"] == "incomplete" and res["n_cells"] == 8
+    assert [r["status"] for r in res["rows"] if r["run"] == "run4"] == ["missing", "missing"]
     print("[compare_memlog] identical -> REPRODUCED; perturbed month -> NOT REPRODUCED with its date; "
-          "unfinished / missing cells")
+          "unfinished / missing / absent cells -> INCOMPLETE")
 
 
 def test_summarize_base(st, fx):
@@ -530,7 +604,40 @@ def test_summarize_base(st, fx):
     assert "numbers only" in md and "| run1 | mag7 |" in md
     for word in ("better", "worse", "outperform", "significant"):
         assert word not in md.lower(), word
-    print("[summarize_base] BASE and HARNESS metrics equal make_table's, means over universes, no claims")
+    # gate stage1_base, recomputed by hand from make_table on the four cells of every (run, universe)
+    import numpy as np
+
+    def tr(run, u, sysdir):
+        c = C.find_cell(C.list_cells(st if sysdir == "base" else fx, sysdirs=(sysdir,)), run, u, sysdir)
+        path = c.files["results"] if c.kind == "ace" else c.files["results_raw"]
+        return make_table.raw_metrics(make_table.load_records(path))["total_return_pct"]
+    gate = res["gate"]
+    assert gate["rule"] == DC.gate_rule("stage1_base") and "1.96 x SD(p) / sqrt(n)" in gate["rule"]
+    for s_, runs in zip(gate["sets"], (("run1", "run2", "run3"), ("run2", "run3"))):
+        cells = [(r, u) for r in runs for u in ("mag7", "balanced15")]
+        d = np.array([tr(r, u, "base") - tr(r, u, "harness") for r, u in cells])
+        p = np.array([tr(r, u, "debater") - tr(r, u, "debater_stop") for r, u in cells])
+        band = 1.96 * p.std(ddof=1) / np.sqrt(len(cells))
+        assert s_["n"] == len(cells) and abs(s_["mean_base_minus_harness_pp"] - d.mean()) < 1e-9
+        assert abs(s_["sd_p_pp"] - p.std(ddof=1)) < 1e-9 and abs(s_["band_pp"] - band) < 1e-9
+        assert s_["outcome"] == ("within_noise" if abs(d.mean()) <= band else "outside_noise")
+        assert s_["decision"] == SB.DECISIONS[s_["outcome"]] and s_["decision"] in md
+    assert [x["set"] for x in gate["sets"]] == ["every requested run", "without run1"]
+    assert "## Gate stage1_base" in md and "> BASE is within the noise of HARNESS" in md
+    # a missing cell (BASE or DEBATER+STOP) leaves the gate undetermined and is listed
+    res = SB.summarize(st, fx, runs=["run1"], universes=["mag7", "sp30"])
+    row = next(r for r in res["rows"] if r["universe"] == "sp30")
+    assert row["base_status"] == "missing" and row["harness_status"] == "missing"
+    assert res["gate"]["sets"][0]["outcome"] == "undetermined" and len(res["gate"]["sets"]) == 1
+    fx3 = os.path.join(os.path.dirname(st), "fx_no_stop")
+    shutil.copytree(fx, fx3, ignore=shutil.ignore_patterns("*.pkl"))
+    shutil.rmtree(os.path.join(fx3, "run2", "mag7", "debater_stop"))
+    res = SB.summarize(st, fx3)
+    assert res["gate"]["sets"][0]["outcome"] == "undetermined" and res["n_pairs"] == 6
+    assert res["gate"]["sets"][0]["missing"] == ["run2/mag7: DEBATER+STOP missing"]
+    assert SB.base_gate(res["rows"][:1], "one")["decision"] == "undetermined: SD(p) needs at least 2 cells"
+    print("[summarize_base] BASE and HARNESS metrics equal make_table's, means over universes, gate stage1_base "
+          "recomputed by hand (every run and without run1), missing cells -> undetermined, no claims")
 
 
 # ---------------------------------------------------------------------------
@@ -559,6 +666,7 @@ def make_standins(root):
     subprocess.run(["git", "init", "-q", repo], check=True)
     _git(repo, "add", "README", "research/study2/PREREG.md")
     _git(repo, "commit", "-q", "-m", "stand-in")
+    _git(repo, "tag", "-a", "study2-prereg", "-m", "Study 2 registration")
     camp = os.path.join(root, "campaign")
     cache = os.path.join(camp, "price_cache")
     os.makedirs(cache)
@@ -583,11 +691,15 @@ def make_standins(root):
     return repo, camp, bindir
 
 
-def fake_vllm(bindir, with_flag):
+def fake_vllm(bindir, with_flag, version=None):
+    """A vllm stand-in: 'serve --help' lists the caching flags, '--version' prints version (when given),
+    anything else (serving) fails."""
     path = os.path.join(bindir, "vllm")
     flag = "--enable-prefix-caching, --no-enable-prefix-caching" if with_flag else "--enable-prefix-caching"
+    ver = f"if [[ \"$1\" == --version ]]; then echo 'INFO 12-05 fake log line'; echo '{version}'; exit 0; fi\n" \
+        if version else ""
     with open(path, "w") as f:
-        f.write("#!/usr/bin/env bash\n"
+        f.write("#!/usr/bin/env bash\n" + ver +
                 "if [[ \"$1\" == serve && \"$2\" == --help* ]]; then\n"
                 f"  echo 'usage: vllm serve [model_tag] [options]'; echo '  {flag}'; echo '  --max-model-len'\n"
                 "  exit 0\nfi\necho 'fake vllm: refusing to serve' >&2; exit 3\n")
@@ -607,8 +719,9 @@ def _tree(path):
 
 
 def run_script(env_extra, bindir=None):
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("SLURM_", "ACE_"))}
-    env.update(DRY_RUN="1", PYTHON=sys.executable, REQUIRE_CLEAN="0", HF_HOME=os.path.join(env_extra["OUT_ROOT"] + ".hf"))
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("SLURM_", "ACE_", "PILOT_", "STAGE1_"))}
+    env.update(DRY_RUN="1", PYTHON=sys.executable, REQUIRE_CLEAN="0",
+               STAGE1_HF_HOME=os.path.join(env_extra["OUT_ROOT"] + ".hf"))
     if bindir:
         env["PATH"] = bindir + os.pathsep + env.get("PATH", "")
     env.update(env_extra)
@@ -713,19 +826,37 @@ def test_run_stage1_dry_runs(tmp):
     assert rc == 0, text[-3000:]
     assert f"research.stage1.shadows --stage1 {pre} --out {pre}/shadows --runs run1 run2 run3" in text
     assert f"research.stage1.analyze_shadows {pre}/shadows" in text and _tree(pre) == before
-    # study2: dry run of the prompts, the run, the analysis
-    ok({"JOB": "study2"}, "ACE_REQUEST_LOG_FULL=1", f"run_study2 --out {out}/study2 --dry_run",
-       f"run_study2 --out {out}/study2\n", f"analyze_study2 {out}/study2", absent=("ace__",))
+    # study2: the registration, the prompt dry run before any server, the run, the analysis
+    text = ok({"JOB": "study2"}, "ACE_REQUEST_LOG_FULL=1", f"run_study2 --out {out}/study2 --dry_run",
+              f"run_study2 --out {out}/study2\n", f"analyze_study2 {out}/study2", "Study 2 registration: tag",
+              absent=("ace__",))
+    assert text.index(f"run_study2 --out {out}/study2 --dry_run") < text.index("+ vllm serve") < \
+        text.index(f"run_study2 --out {out}/study2\n")
     # every job at once, caching off for the shared server (flag detected from a vllm --help)
     fake_vllm(bindir, with_flag=True)
     text = ok({"JOB": "study2 shadows base memlog determinism", "PREFIX_CACHING": "off"},
-              "'vllm serve --help' lists --no-enable-prefix-caching", bindir=bindir)
+              "'vllm serve --help' lists --no-enable-prefix-caching",
+              f"would check gate stage1_pilot in {out}/determinism/report_summary.json",
+              f"would append {out}/RUN_CONFIG: prefix_caching.memlog=off",
+              f"would append {out}/RUN_CONFIG: prefix_caching.shadows=off",
+              "--prefix_caching off --vllm_log_prefix_caching unknown", bindir=bindir)
     serve_lines = [ln for ln in text.splitlines() if ln.startswith("+ vllm serve")]
     assert serve_lines == [vllm_line, vllm_line + " --no-enable-prefix-caching",
                            vllm_line + " --no-enable-prefix-caching"], serve_lines
     pos = [text.index(k) for k in ("determinism/A1", "/memlog\n", "/base\n", "research.stage1.shadows",
-                                   "run_study2")]
+                                   f"run_study2 --out {out}/study2\n")]
     assert pos == sorted(pos), "jobs run in the fixed order"
+    # configs are written only after the checks and the server checks: the pilot's at its first cell, the
+    # shared ones at the first memlog cell, after the shared server and the stage1_pilot check
+    i_det_serve = text.index(vllm_line + "\n")
+    i_det_cfg = text.index(f"would write {out}/determinism/RUN_CONFIG")
+    i_gate = text.index("would check gate stage1_pilot")
+    i_shared_serve = text.rindex(vllm_line + " --no-enable-prefix-caching")
+    i_cfg = text.index(f"would write {out}/RUN_CONFIG")
+    assert i_det_serve < i_det_cfg < text.index(f"--output_dir {out}/determinism/A1")
+    assert text.index("determinism_compare pilot-summary") < i_gate < i_shared_serve < i_cfg < \
+        text.index(f"--output_dir {out}/run1/tech18/memlog")
+    assert text.index(f"would write {out}/run1/RUN_CONFIG") > i_shared_serve
     # failures, each before anything starts
     fake_vllm(bindir, with_flag=False)
     fails({"JOB": "memlog", "PREFIX_CACHING": "off"}, "lists none of: --no-enable-prefix-caching", bindir=bindir)
@@ -744,6 +875,107 @@ def test_run_stage1_dry_runs(tmp):
         f.write("changed\n")
     fails({"JOB": "study2", "REQUIRE_CLEAN": "0"}, "PREREG.md has uncommitted changes")
     _git(repo, "checkout", "--", "research/study2/PREREG.md")
+    # the Study 2 registration tag (as run_study2.sh): missing, or PREREG.md changed after it
+    _git(repo, "tag", "-d", "study2-prereg")
+    fails({"JOB": "study2"}, "tag study2-prereg not found")
+    _git(repo, "tag", "-a", "study2-prereg", "-m", "Study 2 registration")
+    prereg = os.path.join(repo, "research", "study2", "PREREG.md")
+    registered = open(prereg).read()
+    with open(prereg, "a") as f:
+        f.write("edited after registration\n")
+    _git(repo, "commit", "-q", "-am", "edit PREREG")
+    fails({"JOB": "study2"}, "differs from the registered version (tag study2-prereg)")
+    with open(prereg, "w") as f:
+        f.write(registered)
+    _git(repo, "commit", "-q", "-am", "restore PREREG")
+    ok({"JOB": "study2"}, "Study 2 registration: tag study2-prereg")
+
+    # PREFIX_CACHING=off needs a passed stage1_pilot (gates.md); its result is read from PILOT_SUMMARY
+    pilot_dir = os.path.join(tmp, "sh", "pilot")
+    os.makedirs(pilot_dir)
+    pilot_pass, pilot_fail = os.path.join(pilot_dir, "pass.json"), os.path.join(pilot_dir, "fail.json")
+    json.dump({"code": "off_only", "gate": "pass"}, open(pilot_pass, "w"))
+    json.dump({"code": "fails", "gate": "fail"}, open(pilot_fail, "w"))
+    fake_vllm(bindir, with_flag=True)
+    fails({"JOB": "base", "PREFIX_CACHING": "off"}, "needs a passed stage1_pilot", bindir=bindir)
+    fails({"JOB": "base", "PREFIX_CACHING": "off", "PILOT_SUMMARY": pilot_fail}, "gate 'fail', not 'pass'",
+          bindir=bindir)
+    text = ok({"JOB": "base", "PREFIX_CACHING": "off", "PILOT_SUMMARY": pilot_pass},
+              f"Gate stage1_pilot: {pilot_pass} says pass", vllm_line + " --no-enable-prefix-caching\n",
+              bindir=bindir)
+    assert text.index("Gate stage1_pilot") < text.index("+ vllm serve")
+    ok({"JOB": "memlog", "PREFIX_CACHING": "off", "PILOT_SUMMARY": pilot_pass},
+       "WARNING: memlog with PREFIX_CACHING=off is not served as the campaign was", bindir=bindir)
+
+    # prefix caching is recorded per job: memlog served on, shadows may be served off in the same OUT_ROOT
+    commit = subprocess.run(["git", "-C", repo, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    shared = (f"start=2024-01-01 end=2024-12-31 model=Qwen/Qwen2.5-32B-Instruct-AWQ max_tokens=800 capital=1000000 "
+              f"rebalance_days=20 campaign={camp} commit={commit}")
+    served = os.path.join(tmp, "sh", "out_served")
+    _fake_memlog_cells(served, camp)
+    with open(os.path.join(served, "RUN_CONFIG"), "w") as f:
+        f.write(shared + "\nprefix_caching.memlog=on\n")
+    before = _tree(served)
+    rc, text = run_script({**base, "OUT_ROOT": served, "JOB": "shadows", "PREFIX_CACHING": "off",
+                           "PILOT_SUMMARY": pilot_pass}, bindir=bindir)
+    assert rc == 0, text[-3000:]
+    assert f"would append {served}/RUN_CONFIG: prefix_caching.shadows=off" in text and _tree(served) == before
+    assert "--prefix_caching off" in text and f"would write {served}/RUN_CONFIG" not in text
+    fails({"JOB": "memlog", "PREFIX_CACHING": "off", "PILOT_SUMMARY": pilot_pass},
+          "resubmit memlog with PREFIX_CACHING=on", bindir=bindir, out_root=served)
+    with open(os.path.join(served, "RUN_CONFIG"), "w") as f:
+        f.write(shared.replace("commit=", "commit=0") + "\nprefix_caching.memlog=on\n")
+    fails({"JOB": "shadows"}, "use a new OUT_ROOT", out_root=served)
+
+    # serving software: the weights snapshot and vLLM version against the campaign's ENV files
+    camp_env = os.path.join(tmp, "sh", "campaign_env")
+    shutil.copytree(camp, camp_env)
+    for r in ("run1", "run2", "run3"):
+        with open(os.path.join(camp_env, r, f"ENV_{r}.txt"), "w") as f:
+            f.write("job=1 host=n1 commit=0000\nmodel_snapshot=abc123\nvllm==0.8.5\ntorch==2.6.0\n")
+    hf = os.path.join(tmp, "sh", "hf")
+    os.makedirs(os.path.join(hf, "hub", "models--Qwen--Qwen2.5-32B-Instruct-AWQ", "refs"))
+    with open(os.path.join(hf, "hub", "models--Qwen--Qwen2.5-32B-Instruct-AWQ", "refs", "main"), "w") as f:
+        f.write("abc123")
+    env_ok = {"CAMPAIGN": camp_env, "STAGE1_HF_HOME": hf}
+    fake_vllm(bindir, with_flag=True, version="0.8.5")
+    ok({**env_ok, "JOB": "memlog"}, "model_snapshot=abc123 vllm=0.8.5", "run2: model_snapshot abc123 = campaign",
+       "run3: vllm 0.8.5 = campaign", "prefix caching by default on", absent=("DIFFERS",), bindir=bindir)
+    fake_vllm(bindir, with_flag=True, version="0.9.1")
+    fails({**env_ok, "JOB": "memlog"}, "the weights snapshot or vLLM version differs", bindir=bindir)
+    ok({**env_ok, "JOB": "memlog", "ALLOW_ENV_MISMATCH": "1"}, "run1: vllm DIFFERS: here 0.9.1, campaign ['0.8.5']",
+       "WARNING: the weights snapshot or vLLM version differs", bindir=bindir)
+    ok({**env_ok, "JOB": "base"}, "WARNING: the weights snapshot or vLLM version differs", bindir=bindir)
+    fails({**env_ok, "JOB": "memlog", "STAGE1_HF_HOME": os.path.join(tmp, "sh", "no_hf"), "ALLOW_ENV_MISMATCH": "0"},
+          "model_snapshot DIFFERS: here unknown", bindir=bindir)
+    # a vLLM before 0.8 serves with caching off by default: jobs asking for caching on stop before serving
+    fake_vllm(bindir, with_flag=True, version="0.7.3")
+    fails({"JOB": "memlog"}, "before 0.8", bindir=bindir)
+    fails({"JOB": "determinism"}, "before 0.8", bindir=bindir)
+    ok({"JOB": "base", "PREFIX_CACHING": "off", "PILOT_SUMMARY": pilot_pass}, "prefix caching by default off",
+       bindir=bindir)
+    fake_vllm(bindir, with_flag=True)
+
+    # a real (not dry) run that stops in a pre-flight check locks nothing: no RUN_CONFIG, ASSET_ORDER or
+    # runK/RUN_CONFIG, so a resubmission with another PREFIX_CACHING is accepted
+    bin2 = os.path.join(tmp, "sh", "bin2")
+    os.makedirs(bin2)
+    with open(os.path.join(bin2, "module"), "w") as f:
+        f.write("#!/usr/bin/env bash\nexit 0\n")
+    os.chmod(os.path.join(bin2, "module"), 0o755)
+    fake_vllm(bin2, with_flag=False)
+    os.makedirs(os.path.join(repo, "ReAct", "venv", "bin"))
+    open(os.path.join(repo, "ReAct", "venv", "bin", "activate"), "w").close()
+    lock = os.path.join(tmp, "sh", "out_lock")
+    real = {**base, "OUT_ROOT": lock, "JOB": "memlog", "UNIVERSES": "mag7", "LABEL_SEEDS": "0", "DRY_RUN": "0",
+            "HOME": os.path.join(tmp, "sh", "home"), "PILOT_SUMMARY": pilot_pass}
+    rc, text = run_script({**real, "PREFIX_CACHING": "off"}, bindir=bin2)
+    assert rc != 0 and "lists none of: --no-enable-prefix-caching" in text, text[-2000:]
+    for rel in ("RUN_CONFIG", "run1/RUN_CONFIG", "run1/ASSET_ORDER", "determinism/RUN_CONFIG"):
+        assert not os.path.exists(os.path.join(lock, rel)), rel
+    assert os.path.exists(os.path.join(lock, "COMMIT")) and os.path.isdir(os.path.join(lock, "price_cache"))
+    rc, text = run_script({**real, "DRY_RUN": "1", "PREFIX_CACHING": "on"}, bindir=bin2)
+    assert rc == 0 and f"would write {lock}/RUN_CONFIG" in text, text[-2000:]
     # a resumed OUT_ROOT with another config, an inconsistent finished cell
     other = os.path.join(tmp, "sh", "out_other")
     os.makedirs(other)
@@ -793,15 +1025,25 @@ def main():
     test_run_stage1_syntax()
     with tempfile.TemporaryDirectory() as tmp:
         fx = os.path.join(tmp, "campaign")
-        meta = F.build_fixture(fx, systems=FIXTURE_SYSTEMS)
+        # full schema: build_stage1 copies the campaign memory cells as memlog stand-ins, and a logged rerun
+        # writes the full schema (playbook_snapshot, reflection, curator)
+        meta = F.build_fixture(fx, systems=FIXTURE_SYSTEMS, legacy_schema=False)
         print(f"[fixture] {len(C.list_cells(fx))} cells in {meta['seconds']}s")
         st = build_stage1(fx, os.path.join(tmp, "stage1"))
+        # campaign_2024's own logs have the 2024 schema: rewrite the campaign side now, so compare_memlog and
+        # summarize_base read 2024-schema campaign cells as they will on the cluster
+        legacy = [c for c in C.list_cells(fx) if c.kind == "ace" and c.sysdir in C.CAMPAIGN_SYSDIRS]
+        for c in legacy:
+            F.to_legacy_schema(c.path)
+        assert legacy and all("playbook_snapshot" not in r for c in legacy if c.sysdir == "memory"
+                              for r in C.read_jsonl(c.files["decisions"]))
+        print(f"[fixture] {len(legacy)} campaign cells rewritten to the 2024 log schema")
         out = os.path.join(st, "shadows")
         test_placebo_never_uses_future(st)
         test_shadows_end_to_end(st, out)
         test_shadows_resume_and_limit(st, out, tmp)
         test_shadows_guards(st, tmp)
-        test_analyze_shadows(out)
+        test_analyze_shadows(out, tmp)
         test_compare_memlog(st, fx, tmp)
         test_summarize_base(st, fx)
         test_determinism_real_cells(fx, tmp)

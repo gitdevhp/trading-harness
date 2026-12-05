@@ -14,17 +14,24 @@ compares, month by month:
   * final NAV and total return (results.json), and the largest daily NAV gap,
   * the final playbook text, LLM call counts, price data hash and settings.
 
+The pairs compared are the requested grid (expected_grid): --runs x
+--universes; without --runs every run of the campaign (and of OUT_ROOT),
+without --universes every universe in that run's ASSET_ORDER. A requested
+pair with no memlog directory is a row with status missing, never left out.
+
 Verdict rule (fixed before any rerun exists):
   identical     same decision dates and identical executed weights in every
                 month (cell level);
   diverged      anything else, with the first divergence date;
   incomplete    the memlog cell has not finished;
+  missing       the memlog cell does not exist;
   no_campaign   the campaign has no finished memory cell for (run, universe).
 Overall:
   REPRODUCED      every requested pair finished and is identical: "logging
                   and serving reproduce the campaign";
   NOT REPRODUCED  at least one finished pair diverged;
-  INCOMPLETE      no finished pair diverged but some pair is not finished;
+  INCOMPLETE      no finished pair diverged but some pair is not finished,
+                  missing or without a campaign cell;
   NO DATA         no pair could be compared.
 Numbers only: nothing here says why a cell diverged. A data_hash or settings
 difference is listed next to the cell.
@@ -67,10 +74,57 @@ def _settings(manifest):
     return out
 
 
-def compare_cells(memlog, memory):
+def run_key(name):
+    digits = "".join(ch for ch in name if ch.isdigit())
+    return (int(digits) if digits else 0, name)
+
+
+def _universe_key(u):
+    order = C.UNIVERSE_ORDER
+    return (order.index(u) if u in order else len(order), u)
+
+
+def expected_grid(stage1, campaign, runs=None, universes=None, sysdir="memlog"):
+    """[(run, universe)] a comparison must cover, in run and universe order:
+    the requested runs x the requested universes. runs=None: every run of the
+    campaign and of the stage1 tree. universes=None: the universes in the
+    run's ASSET_ORDER (the campaign's, else the stage1 tree's), else the
+    universe directories holding a `sysdir` cell; a requested run with none of
+    these gets the universes of the other runs, so it is never dropped."""
+    if runs is None:
+        found = set()
+        for root in (campaign, stage1):
+            if os.path.isdir(root):
+                found |= set(C.list_runs(root))
+        runs = sorted(found, key=run_key)
+    per_run = {}
+    for run in runs:
+        if universes is not None:
+            per_run[run] = list(universes)
+            continue
+        unis = []
+        for root in (campaign, stage1):
+            if os.path.exists(os.path.join(root, run, "ASSET_ORDER")):
+                unis = list(C.read_asset_order(os.path.join(root, run)))
+                break
+        if not unis and os.path.isdir(os.path.join(stage1, run)):
+            unis = sorted({c.universe for c in C.list_cells(stage1, runs=[run], sysdirs=(sysdir,))},
+                          key=_universe_key)
+        per_run[run] = unis
+    union = sorted({u for us in per_run.values() for u in us}, key=_universe_key)
+    grid = []
+    for run in runs:
+        grid += [(run, u) for u in (per_run[run] or union) if (run, u) not in grid]
+    return grid
+
+
+def compare_cells(memlog, memory, run=None, universe=None):
     """Compare one memlog cell with its campaign memory cell (Cell objects;
-    memory may be None). Returns a dict (see the module docstring)."""
-    row = {"run": memlog.run, "universe": memlog.universe, "memlog": memlog.path,
+    memory may be None; memlog None gives a row with status missing for
+    run, universe). Returns a dict (see the module docstring)."""
+    row = {"run": memlog.run if memlog is not None else run,
+           "universe": memlog.universe if memlog is not None else universe,
+           "memlog": memlog.path if memlog is not None else None,
            "memory": memory.path if memory is not None else None, "status": None,
            "n_decisions": None, "n_executed_identical": None, "n_pre_harness_identical": None,
            "first_divergence": None, "first_divergence_l1_pp": None, "max_l1_pp": None,
@@ -78,6 +132,9 @@ def compare_cells(memlog, memory):
            "max_daily_nav_rel_diff": None, "playbook_identical": None, "calls_memlog": None, "calls_memory": None,
            "data_hash_equal": None, "tickers_equal": None, "settings_differ": {}, "request_log": None,
            "git_sha_memlog": None, "git_sha_memory": None, "notes": []}
+    if memlog is None:
+        row["status"] = "missing"
+        return row
     if not memlog.complete:
         row["status"] = "incomplete"
         return row
@@ -147,29 +204,36 @@ def compare_cells(memlog, memory):
 def verdict(rows):
     """(code, one line) from the overall rule in the module docstring."""
     n = len(rows)
-    by = {s: [r for r in rows if r["status"] == s] for s in ("identical", "diverged", "incomplete", "no_campaign")}
+    by = {s: [r for r in rows if r["status"] == s]
+          for s in ("identical", "diverged", "incomplete", "missing", "no_campaign")}
     done = len(by["identical"]) + len(by["diverged"])
     if done == 0:
-        return "no_data", f"NO DATA: none of the {n} memlog cells could be compared with a finished campaign cell"
+        return "no_data", (f"NO DATA: none of the {n} requested pairs could be compared ({len(by['missing'])} "
+                           f"memlog cells missing, {len(by['incomplete'])} unfinished, {len(by['no_campaign'])} "
+                           f"without a finished campaign cell)")
     if by["diverged"]:
         firsts = ", ".join(f"{r['run']}/{r['universe']} {r['first_divergence']}" for r in by["diverged"])
         return "not_reproduced", (f"NOT REPRODUCED: {len(by['diverged'])} of {done} finished cells diverge from the "
                                   f"campaign (first divergence: {firsts})")
     if len(by["identical"]) < n:
         return "incomplete", (f"INCOMPLETE: all {done} finished cells are identical to the campaign in every month; "
-                              f"{len(by['incomplete'])} memlog cells unfinished, {len(by['no_campaign'])} without "
-                              f"a finished campaign cell")
+                              f"of the {n} requested pairs, {len(by['incomplete'])} memlog cells unfinished, "
+                              f"{len(by['missing'])} missing, {len(by['no_campaign'])} without a finished "
+                              f"campaign cell")
     return "reproduced", (f"REPRODUCED: logging and serving reproduce the campaign ({n} of {n} cells identical "
                           f"in every month)")
 
 
 def compare(stage1, campaign, runs=None, universes=None):
+    grid = expected_grid(stage1, campaign, runs, universes)
     cells = C.list_cells(stage1, runs=runs, universes=universes, sysdirs=("memlog",))
     camp = C.list_cells(campaign, runs=runs, universes=universes, sysdirs=("memory",))
-    rows = [compare_cells(c, C.find_cell(camp, c.run, c.universe, "memory")) for c in cells]
+    pairs = grid + [(c.run, c.universe) for c in cells if (c.run, c.universe) not in grid]
+    rows = [compare_cells(C.find_cell(cells, run, u, "memlog"), C.find_cell(camp, run, u, "memory"), run, u)
+            for run, u in pairs]
     code, text = verdict(rows)
     return {"stage1": os.path.abspath(stage1), "campaign": os.path.abspath(campaign), "n_cells": len(rows),
-            "verdict_code": code, "verdict": text, "rows": rows}
+            "requested": [list(p) for p in grid], "verdict_code": code, "verdict": text, "rows": rows}
 
 
 def _f(x, nd=2):

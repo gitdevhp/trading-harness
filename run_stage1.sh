@@ -17,22 +17,26 @@
 #                logged. One server with prefix caching ON runs A1 (HARNESS+DEBATER, --systems intra),
 #                then B1 (HARNESS+MEMORY, --systems memory_only), then A2 (A1 again). A fresh server with
 #                caching OFF runs A3, B3, A4. Then research.stage1.determinism_compare on (A1,A2), (A3,A4),
-#                (A1,A3) and (B1,B3), plus the pilot rule -> OUT_ROOT/determinism/report.md. This job runs
-#                its own two servers whatever PREFIX_CACHING says. If a server's group of three cells is
-#                unfinished, the whole group is moved aside (<cell>.stale.<time>) and run again, so the
-#                three cells always share one server.
+#                (A1,A3) and (B1,B3), plus gate stage1_pilot (research/step0/gates.md: A3 vs A4 must be
+#                bit-identical; the other pairs are information only) -> OUT_ROOT/determinism/report.md and
+#                report_summary.json. The pilot does not choose the caching setting (gate 0.3 does); it is the
+#                precondition for any job served with caching off. This job runs its own two servers whatever
+#                PREFIX_CACHING says. If a server's group of three cells is unfinished, the whole group is moved
+#                aside (<cell>.stale.<time>) and run again, so the three cells always share one server.
 #   memlog       HARNESS+MEMORY rerun with memory logging and request hashes (--systems memory_only
 #                --log_requests) for every run and universe -> OUT_ROOT/runK/<universe>/memlog; then
 #                research.stage1.compare_memlog against CAMPAIGN/runK/<universe>/memory
 #                -> OUT_ROOT/memlog_compare.md.
 #   base         BASE (--systems baseline --log_requests) -> OUT_ROOT/runK/<universe>/base; then
-#                research.stage1.summarize_base, next to the campaign's HARNESS row
-#                -> OUT_ROOT/base_summary.md (numbers only).
+#                research.stage1.summarize_base, next to the campaign's HARNESS row, with gate stage1_base
+#                -> OUT_ROOT/base_summary.md (numbers and the registered rule's outcome only).
 #   shadows      none / real / placebo memory shadows at every logged memlog state (research.stage1.shadows;
 #                stops at once unless every requested memlog cell has finished) -> OUT_ROOT/shadows/;
 #                research.stage1.analyze_shadows -> OUT_ROOT/shadows/analysis.md (exploratory).
-#   study2       Reflector outcome-bias factorial (research/study2/PREREG.md must be committed and
-#                unchanged): dry run, run, analysis -> OUT_ROOT/study2/ (analysis.md).
+#   study2       Reflector outcome-bias factorial (registered: the annotated tag study2-prereg exists, HEAD
+#                contains it, research/study2/PREREG.md equals the tagged text and is unchanged): the prompt
+#                dry run (before any server starts; its prompt set must be the registered one), the run, the
+#                analysis -> OUT_ROOT/study2/ (analysis.md).
 #
 # Options (environment variables; sbatch exports the submitting shell's environment):
 #   JOB="determinism"   any of: determinism memlog base shadows study2.
@@ -42,7 +46,10 @@
 #   PREFIX_CACHING=on   on (default): the campaign's server setting (vLLM's default). off: adds vLLM's flag
 #                       that disables prefix caching, found in 'vllm serve --help' (for example
 #                       --no-enable-prefix-caching); the job stops if the installed vLLM has none. Applies to
-#                       memlog, base, shadows and study2.
+#                       memlog, base, shadows and study2, and is recorded per job: a job that resumes its own
+#                       outputs with another setting is refused, other jobs may differ. With off, gate
+#                       stage1_pilot must have passed (PILOT_SUMMARY, default
+#                       OUT_ROOT/determinism/report_summary.json, says gate "pass"), or the job stops.
 #   REQUIRE_CLEAN=1     1 (default): stop when tracked files have uncommitted changes. 0: run anyway; the
 #                       diff is saved to OUT_ROOT/git_diff_<job>.patch and manifests record git_dirty=true.
 #   UNIVERSES="..."     default all six: tech18 mag7 balanced15 sp30 diversified40 volatile25.
@@ -52,15 +59,25 @@
 #                       the campaign cells, and compare_memlog lists the setting.
 #   DRY_RUN=1           run every check, print every command and the vLLM command lines; start nothing and
 #                       write nothing.
+#   ALLOW_ENV_MISMATCH=0  1: let memlog run although the weights snapshot or vLLM version differs from the
+#                       campaign's ENV files (always a warning for the other jobs).
 #   ROOT_DIR=dir        the checkout to run from (default: the cluster path below). PYTHON=python is the
-#                       interpreter used after the venv is activated.
+#                       interpreter used after the venv is activated. HF_HOME is always $HOME/hf_cache, as in
+#                       run_run1_refresh.sh (STAGE1_HF_HOME overrides it for the tests only).
 #
 # Integrity:
-#   * OUT_ROOT/RUN_CONFIG (memlog, base, shadows, study2) and OUT_ROOT/determinism/RUN_CONFIG hold the
-#     commit, model, max_tokens, prefix caching setting, window and campaign path. A job whose values
-#     differ refuses to start: use a new OUT_ROOT. The pilot has its own file because it runs both
-#     caching settings, so its result can decide PREFIX_CACHING for the later jobs. Never pull or edit
-#     this checkout while a chain is running.
+#   * OUT_ROOT/RUN_CONFIG: its first line holds the commit, model, max_tokens, window and campaign path
+#     shared by memlog, base, shadows and study2; then one line per job, prefix_caching.<job>=on|off.
+#     OUT_ROOT/determinism/RUN_CONFIG holds the pilot's (prefix_caching=on_then_off). A job whose values
+#     differ refuses to start: use a new OUT_ROOT. These files (and runK/RUN_CONFIG, runK/ASSET_ORDER)
+#     are written only after every pre-flight check and the server's checks have passed, just before the
+#     first cell or step runs, so a job that stopped early locks nothing. Never pull or edit this
+#     checkout while a chain is running.
+#   * Serving software: the weights snapshot (HF_HOME refs/main) and the vLLM version ('vllm --version')
+#     are compared with model_snapshot= and vllm== in CAMPAIGN/runK/ENV_*.txt. A difference stops memlog
+#     (a rerun of the campaign's cells) unless ALLOW_ENV_MISMATCH=1, and is a warning for the other jobs.
+#     A vLLM older than 0.8 (V0 engine: prefix caching off by default) stops any job that asks for caching
+#     on, before a server starts.
 #   * Prices: CAMPAIGN/price_cache is copied once into OUT_ROOT/price_cache and checked against every
 #     CAMPAIGN/runK/price_cache.sha256 present; every cell reads only that copy (ACE_PRICE_CACHE). A job
 #     stops if a price file it needs is missing instead of downloading it. The pilot's shorter window is
@@ -79,9 +96,11 @@
 #   j3=$(JOB=base CAMPAIGN=$C OUT_ROOT=$O sbatch --parsable --dependency=afterany:${j2%%;*} run_stage1.sh)
 #   j4=$(JOB=shadows CAMPAIGN=$C OUT_ROOT=$O sbatch --parsable --dependency=afterany:${j3%%;*} run_stage1.sh)
 #   JOB=study2 CAMPAIGN=$C OUT_ROOT=$O sbatch --dependency=afterany:${j4%%;*} run_stage1.sh
-# memlog reruns the campaign's cells, so it is served as the campaign was (PREFIX_CACHING=on). Read
-# OUT_ROOT/determinism/report.md first: to serve the later jobs with caching off, submit them with
-# PREFIX_CACHING=off before any of them has written OUT_ROOT/RUN_CONFIG, or use a new OUT_ROOT.
+# memlog reruns the campaign's cells, so it is served as the campaign was (PREFIX_CACHING=on). For base,
+# shadows and study2 the setting comes from gate 0.3 in the Step 0 report ("every new run uses
+# --no-enable-prefix-caching" only on its first branch); with PREFIX_CACHING=off they need a passed
+# stage1_pilot (OUT_ROOT/determinism/report.md). Each job records its own setting, so memlog served on and
+# shadows served off can share one OUT_ROOT.
 # Check a chain before submitting it: DRY_RUN=1 JOB="determinism memlog base shadows study2" bash run_stage1.sh
 #
 # Rough cost, scaled from the plan's token estimates and 2024's throughput (about 6.5M tokens per 24 h job,
@@ -96,7 +115,8 @@
 # Outputs (OUT_ROOT): RUN_CONFIG, COMMIT, ENV_<job>.txt, git_diff_<job>.patch (REQUIRE_CLEAN=0 only),
 # price_cache/, runK/{ASSET_ORDER,RUN_CONFIG,COMMIT,price_cache.sha256}, runK/<universe>/{memlog,base}/,
 # memlog_compare.{md,json}, base_summary.{md,json}, determinism/{A1,B1,A2,A3,B3,A4}/,
-# determinism/report.{md,json}, shadows/, study2/, vllm_<job>_<server>.log, vllm_metrics_*.txt.
+# determinism/report.{md,json}, determinism/report_summary.json, shadows/ (manifest.json records the
+# serving setting), study2/, vllm_<job>_<server>.log, vllm_metrics_*.txt.
 # The analysis steps (compare_memlog, summarize_base, determinism_compare, analyze_shadows,
 # analyze_study2) are CPU only and can be rerun by hand from the repo root with the same arguments.
 
@@ -129,7 +149,7 @@ else
     source "${REACT_DIR}/venv/bin/activate"
 fi
 
-export HF_HOME="${HF_HOME:-$HOME/hf_cache}"
+export HF_HOME="${STAGE1_HF_HOME:-$HOME/hf_cache}"   # as run_run1_refresh.sh; STAGE1_HF_HOME is for the tests
 export VLLM_USE_FLASHINFER_SAMPLER=0
 unset ACE_TEMPERATURE
 unset ACE_REQUEST_LOG   # every step writes its own request logs
@@ -155,12 +175,15 @@ PREFIX_CACHING="${PREFIX_CACHING:-on}"
 REQUIRE_CLEAN="${REQUIRE_CLEAN:-1}"
 UNIVERSES="${UNIVERSES:-tech18 mag7 balanced15 sp30 diversified40 volatile25}"
 LABEL_SEEDS="${LABEL_SEEDS:-0 2 3}"
+ALLOW_ENV_MISMATCH="${ALLOW_ENV_MISMATCH:-0}"
 JOB_ID="${SLURM_JOB_ID:-local_$(date +%Y%m%d_%H%M%S)}"
 
 abspath() { case "$1" in /*) echo "$1" ;; *) echo "$PWD/$1" ;; esac; }
 CAMPAIGN="$(abspath "${CAMPAIGN:-${ROOT_DIR}/campaign_2024}")"
 OUT_ROOT="$(abspath "${OUT_ROOT:-${ROOT_DIR}/stage1_2024}")"
 DET_DIR="${OUT_ROOT}/determinism"
+PILOT_SUMMARY_SET=""
+[[ -z "${PILOT_SUMMARY:-}" ]] || PILOT_SUMMARY_SET="$(abspath "$PILOT_SUMMARY")"
 
 # ── Validate the variables ───────────────────────────────────────────────────
 ALL_JOBS=(determinism memlog base shadows study2)
@@ -172,6 +195,11 @@ done
 has_job() { [[ " ${JOB_LIST[*]} " == *" $1 "* ]]; }
 [[ "$PREFIX_CACHING" == "on" || "$PREFIX_CACHING" == "off" ]] || die "PREFIX_CACHING must be on or off"
 [[ "$REQUIRE_CLEAN" == "0" || "$REQUIRE_CLEAN" == "1" ]] || die "REQUIRE_CLEAN must be 0 or 1"
+[[ "$ALLOW_ENV_MISMATCH" == "0" || "$ALLOW_ENV_MISMATCH" == "1" ]] || die "ALLOW_ENV_MISMATCH must be 0 or 1"
+if has_job memlog && [[ "$PREFIX_CACHING" == "off" ]]; then
+    echo "WARNING: memlog with PREFIX_CACHING=off is not served as the campaign was; compare_memlog then tests" \
+         "logging and the caching change together"
+fi
 [[ "$MAX_TOKENS" =~ ^[0-9]+$ ]] || die "MAX_TOKENS must be a positive integer"
 [[ "$MAX_TOKENS" == "800" ]] || echo "WARNING: MAX_TOKENS=${MAX_TOKENS}, not the campaign's 800; memlog is then not" \
                                      "a rerun of the campaign cells"
@@ -206,32 +234,84 @@ if [[ -n "$(git status --porcelain --untracked-files=no --ignore-submodules=all)
     echo "WARNING: working tree has uncommitted changes; manifests will record git_dirty=true" \
          "(diff saved to ${OUT_ROOT}/git_diff_${JOB_ID}.patch)"
 fi
-if has_job study2; then  # the registration: PREREG.md committed and unchanged (as research/study2/run_study2.sh)
+if has_job study2; then  # the registration, checked as research/study2/run_study2.sh does
     PREREG=research/study2/PREREG.md
-    git ls-files --error-unmatch "$PREREG" >/dev/null 2>&1 \
-        || die "${PREREG} is not committed; commit it first (the commit is the registration)"
+    REG_TAG=study2-prereg
+    git rev-parse -q --verify "refs/tags/${REG_TAG}^{commit}" >/dev/null \
+        || die "tag ${REG_TAG} not found. Register first: commit the reviewed ${PREREG}," \
+               "git tag -a ${REG_TAG} -m 'Study 2 registration' <commit>, git push origin ${REG_TAG}; here: git fetch --tags"
+    git merge-base --is-ancestor "${REG_TAG}" HEAD || die "HEAD does not contain the registration commit (tag ${REG_TAG})"
+    git diff --quiet "${REG_TAG}" HEAD -- "$PREREG" \
+        || die "${PREREG} at HEAD differs from the registered version (tag ${REG_TAG})"
     git diff --quiet HEAD -- "$PREREG" || die "${PREREG} has uncommitted changes"
+    echo "Study 2 registration: tag ${REG_TAG} = $(git rev-parse "${REG_TAG}^{commit}"), ${PREREG} unchanged"
 fi
 
-# ── Run configs (refuse to resume with different ones) ───────────────────────
-check_config() {  # file, expected content
-    if [[ -f "$1" && "$(cat "$1")" != "$2" ]]; then
-        die "$1 holds '$(cat "$1")', not '$2'; use a new OUT_ROOT"
-    fi
-    if [[ "$DRY_RUN" == "1" ]]; then echo "would write $1: $2"
-    else mkdir -p "$(dirname "$1")"; echo "$2" > "$1"
+# ── Run configs: checked now, written just before the first cell or step runs ─
+# (a job that stops in a pre-flight check or at server start locks nothing)
+# Groups: det (the pilot's file, flushed at its first cell), shared (OUT_ROOT/RUN_CONFIG and runK/RUN_CONFIG,
+# flushed at the first memlog/base cell or shadows/study2 step, after the shared server's checks), any
+# (ASSET_ORDER copies, equal to the campaign's: flushed by either).
+PENDING_PATHS=()
+PENDING_TEXTS=()
+PENDING_MODES=()
+PENDING_GROUPS=()
+WRITE_GROUP=""
+queue_write() {  # group, file, exact content, write|append
+    PENDING_GROUPS+=("$1"); PENDING_PATHS+=("$2"); PENDING_TEXTS+=("$3"); PENDING_MODES+=("$4")
+}
+flush_writes() {  # group: write its queued files (and the "any" ones) once
+    local i
+    for i in "${!PENDING_PATHS[@]}"; do
+        [[ "${PENDING_GROUPS[$i]}" == "$1" || "${PENDING_GROUPS[$i]}" == "any" ]] || continue
+        if [[ "$DRY_RUN" == "1" ]]; then
+            echo "would ${PENDING_MODES[$i]} ${PENDING_PATHS[$i]}: $(printf '%s' "${PENDING_TEXTS[$i]}" | head -n 1)"
+        else
+            mkdir -p "$(dirname "${PENDING_PATHS[$i]}")"
+            if [[ "${PENDING_MODES[$i]}" == "append" ]]; then printf '%s' "${PENDING_TEXTS[$i]}" >> "${PENDING_PATHS[$i]}"
+            else printf '%s' "${PENDING_TEXTS[$i]}" > "${PENDING_PATHS[$i]}"
+            fi
+        fi
+        PENDING_GROUPS[$i]=done
+    done
+}
+check_config() {  # group, file, expected content (one line): refuse a different one; queue the write
+    if [[ -f "$2" ]]; then
+        [[ "$(cat "$2")" == "$3" ]] || die "$2 holds '$(cat "$2")', not '$3'; use a new OUT_ROOT"
+    else
+        queue_write "$1" "$2" "$3"$'\n' write
     fi
 }
 BASE_CONFIG="model=${MODEL} max_tokens=${MAX_TOKENS} capital=${INITIAL_CAPITAL} rebalance_days=${REBALANCE_DAYS} campaign=${CAMPAIGN} commit=${COMMIT}"
-SHARED_CONFIG="start=${START_DATE} end=${END_DATE} ${BASE_CONFIG} prefix_caching=${PREFIX_CACHING}"
+SHARED_CONFIG="start=${START_DATE} end=${END_DATE} ${BASE_CONFIG}"
 DET_CONFIG="start=${START_DATE} end=${DET_END} universe=${DET_UNIVERSE} label_seed=${DET_SEED} ${BASE_CONFIG} prefix_caching=on_then_off"
+check_shared_config() {  # OUT_ROOT/RUN_CONFIG: the shared first line, then prefix_caching.<job>=on|off per job
+    local f="${OUT_ROOT}/RUN_CONFIG" j line
+    if [[ -f "$f" ]]; then
+        [[ "$(head -n 1 "$f")" == "$SHARED_CONFIG" ]] \
+            || die "$f holds '$(head -n 1 "$f")', not '${SHARED_CONFIG}'; use a new OUT_ROOT"
+    else
+        queue_write shared "$f" "${SHARED_CONFIG}"$'\n' write
+    fi
+    for j in memlog base shadows study2; do
+        has_job "$j" || continue
+        line="$( { grep -E "^prefix_caching\.${j}=" "$f" 2>/dev/null || true; } | tail -n 1)"
+        if [[ -z "$line" ]]; then
+            queue_write shared "$f" "prefix_caching.${j}=${PREFIX_CACHING}"$'\n' append
+        elif [[ "$line" != "prefix_caching.${j}=${PREFIX_CACHING}" ]]; then
+            die "$f says ${line}: ${j} has outputs in this OUT_ROOT served with that setting; resubmit ${j} with" \
+                "PREFIX_CACHING=${line#*=} or use a new OUT_ROOT"
+        fi
+    done
+}
 if [[ "$DRY_RUN" == "0" ]]; then
     mkdir -p "$OUT_ROOT"
     OUT_ROOT="$(cd "$OUT_ROOT" && pwd)"
     DET_DIR="${OUT_ROOT}/determinism"
 fi
-(( SHARED_JOBS )) && check_config "${OUT_ROOT}/RUN_CONFIG" "$SHARED_CONFIG"
-has_job determinism && check_config "${DET_DIR}/RUN_CONFIG" "$DET_CONFIG"
+PILOT_SUMMARY="${PILOT_SUMMARY_SET:-${DET_DIR}/report_summary.json}"
+(( SHARED_JOBS )) && check_shared_config
+has_job determinism && check_config det "${DET_DIR}/RUN_CONFIG" "$DET_CONFIG"
 
 # ── Ticker orders: rebuilt with ace_harness.universes, must equal the campaign's ─
 declare -A TICKERS=()
@@ -260,9 +340,10 @@ prepare_order() {  # run, seed
         TICKERS["${run}:${line%%:*}"]="$(echo "${line#*:}" | xargs)"
     done < "$camp"
     local out="${OUT_ROOT}/${run}/ASSET_ORDER"
-    if [[ -f "$out" ]] && ! cmp -s "$out" "$camp"; then die "${out} differs from ${camp}"; fi
-    if [[ "$DRY_RUN" == "1" ]]; then echo "would write ${out} (${run}, seed ${seed}; equal to ${camp})"
-    else mkdir -p "${OUT_ROOT}/${run}"; printf '%s' "$text" > "$out"
+    if [[ -f "$out" ]]; then
+        cmp -s "$out" "$camp" || die "${out} differs from ${camp}"
+    else
+        queue_write any "$out" "$text" write
     fi
 }
 tickers_of() {  # run, universe
@@ -274,10 +355,11 @@ if (( CELL_JOBS )); then
     for i in "${!RUN_LIST[@]}"; do
         prepare_order "${RUN_LIST[$i]}" "${SEED_LIST[$i]}"
         for u in "${UNIVERSE_LIST[@]}"; do tickers_of "${RUN_LIST[$i]}" "$u" >/dev/null; done
-        # per-run RUN_CONFIG in the campaign's format (research.common.campaign.read_run)
-        rc="start=${START_DATE} end=${END_DATE} model=${MODEL} max_tokens=${MAX_TOKENS} capital=${INITIAL_CAPITAL} rebalance_days=${REBALANCE_DAYS} commit=${COMMIT} prefix_caching=${PREFIX_CACHING}"
+        # per-run RUN_CONFIG in the campaign's format (research.common.campaign.read_run); the serving
+        # setting of each job is in OUT_ROOT/RUN_CONFIG and in runK/COMMIT
+        rc="start=${START_DATE} end=${END_DATE} model=${MODEL} max_tokens=${MAX_TOKENS} capital=${INITIAL_CAPITAL} rebalance_days=${REBALANCE_DAYS} commit=${COMMIT}"
         if [[ "${SEED_LIST[$i]}" != "0" ]]; then rc+=" label_seed=${SEED_LIST[$i]}"; fi
-        check_config "${OUT_ROOT}/${RUN_LIST[$i]}/RUN_CONFIG" "$rc"
+        check_config shared "${OUT_ROOT}/${RUN_LIST[$i]}/RUN_CONFIG" "$rc"
     done
 fi
 if has_job determinism; then
@@ -335,6 +417,71 @@ if (( NEEDS_PRICES )); then
     export ACE_PRICE_CACHE="$SNAP"
 fi
 
+# ── Serving software: the campaign's weights snapshot and vLLM version ───────
+LOCAL_SNAPSHOT="$(cat "${HF_HOME}/hub/models--${MODEL//\//--}/refs/main" 2>/dev/null || echo unknown)"
+LOCAL_VLLM=unknown
+if command -v vllm >/dev/null 2>&1; then  # the binary that will serve
+    LOCAL_VLLM="$( { vllm --version 2>/dev/null || true; } | grep -Eo '^[0-9]+\.[0-9]+[^[:space:]]*' | tail -n 1 || true)"
+    [[ -n "$LOCAL_VLLM" ]] || LOCAL_VLLM=unknown
+fi
+check_serving_env() {  # runs...: compare with model_snapshot= / vllm== in CAMPAIGN/runK/ENV_*.txt; exit 3 = differs
+    "$PYTHON" - "$CAMPAIGN" "$LOCAL_SNAPSHOT" "$LOCAL_VLLM" "$@" <<'PYEOF'
+import glob, os, sys
+camp, snap, vllm, runs = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
+bad = 0
+for run in runs:
+    rec = {"model_snapshot": set(), "vllm": set()}
+    for path in sorted(glob.glob(os.path.join(camp, run, "ENV_*.txt"))):
+        with open(path, errors="replace") as f:
+            for line in f:
+                line = line.strip()
+                if line.startswith("model_snapshot="):
+                    value = line.split("=", 1)[1]
+                    if value and value != "unknown":
+                        rec["model_snapshot"].add(value)
+                elif line.lower().startswith("vllm=="):
+                    rec["vllm"].add(line.split("==", 1)[1])
+    for key, here in (("model_snapshot", snap), ("vllm", vllm)):
+        seen = sorted(rec[key])
+        if not seen:
+            print(f"  {run}: the campaign's ENV files record no {key}; not compared")
+        elif here in seen:
+            print(f"  {run}: {key} {here} = campaign" + (f" (campaign files list several: {seen})" if len(seen) > 1 else ""))
+        else:
+            bad += 1
+            print(f"  {run}: {key} DIFFERS: here {here}, campaign {seen}")
+sys.exit(3 if bad else 0)
+PYEOF
+}
+ENV_RUNS=()
+(( CELL_JOBS || SHARED_JOBS )) && ENV_RUNS+=("${RUN_LIST[@]}")
+has_job determinism && ENV_RUNS+=(run1)
+mapfile -t ENV_RUNS < <(printf '%s\n' "${ENV_RUNS[@]}" | sort -u)
+echo "Serving software: model_snapshot=${LOCAL_SNAPSHOT} vllm=${LOCAL_VLLM}; compared with ${CAMPAIGN}/runK/ENV_*.txt"
+ENV_CHECK=match
+ENV_RC=0
+check_serving_env "${ENV_RUNS[@]}" || ENV_RC=$?
+if (( ENV_RC == 3 )); then
+    ENV_CHECK=differs
+    if has_job memlog && [[ "$ALLOW_ENV_MISMATCH" != "1" ]]; then
+        die "memlog reruns the campaign's cells, but the weights snapshot or vLLM version differs from the" \
+            "campaign's (above); a divergence would not be attributable to logging. Fix the environment, or set" \
+            "ALLOW_ENV_MISMATCH=1 to run anyway"
+    fi
+    echo "WARNING: the weights snapshot or vLLM version differs from the campaign's (above); recorded in ENV_${JOB_ID}.txt"
+elif (( ENV_RC != 0 )); then
+    die "the serving-software check failed (exit ${ENV_RC})"
+fi
+# vLLM before 0.8 (the V0 engine by default) serves with prefix caching off unless asked; the campaign's
+# servers reported enable_prefix_caching=True without a flag. Stop before any GPU time if this vLLM's
+# default is not what a server of this job asks for.
+VLLM_DEFAULT_CACHING="$("$PYTHON" -c "import re,sys; m=re.match(r'(\d+)\.(\d+)', sys.argv[1]); print('unknown' if not m else ('off' if (int(m.group(1)), int(m.group(2))) < (0, 8) else 'on'))" "$LOCAL_VLLM")"
+if [[ "$VLLM_DEFAULT_CACHING" == "off" ]] && { has_job determinism || { (( SHARED_JOBS )) && [[ "$PREFIX_CACHING" == "on" ]]; }; }; then
+    die "vLLM ${LOCAL_VLLM} (before 0.8) serves with prefix caching off by default, so a server of this job" \
+        "asked for caching on would not have the campaign's setting; use the campaign's vLLM"
+fi
+echo "vLLM ${LOCAL_VLLM}: prefix caching by default ${VLLM_DEFAULT_CACHING} (the startup log is checked as well)"
+
 # ── Provenance ───────────────────────────────────────────────────────────────
 if [[ "$DRY_RUN" == "0" ]]; then
     echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) job=${JOB_ID} commit=${COMMIT} jobs=${JOB// /,} prefix_caching=${PREFIX_CACHING}" \
@@ -343,7 +490,9 @@ if [[ "$DRY_RUN" == "0" ]]; then
     {   # software and weights this job ran with
         echo "job=${JOB_ID} host=$(hostname) commit=${COMMIT} jobs=${JOB} prefix_caching=${PREFIX_CACHING}"
         nvidia-smi -L 2>/dev/null || true
-        echo "model_snapshot=$(cat "${HF_HOME}/hub/models--${MODEL//\//--}/refs/main" 2>/dev/null || echo unknown)"
+        echo "model_snapshot=${LOCAL_SNAPSHOT}"
+        echo "vllm_version=${LOCAL_VLLM}"
+        echo "campaign_env_check=${ENV_CHECK} allow_env_mismatch=${ALLOW_ENV_MISMATCH}"
         pip freeze 2>/dev/null | grep -iE '^(vllm|torch|transformers|openai|yfinance|pandas|numpy|scipy)==' || true
     } > "${OUT_ROOT}/ENV_${JOB_ID}.txt"
 else
@@ -382,6 +531,38 @@ if has_job determinism || { (( SHARED_JOBS )) && [[ "$PREFIX_CACHING" == "off" ]
 fi
 cache_flags() { [[ "$1" == "off" ]] && echo "$NO_CACHE_FLAG"; return 0; }
 
+# gates.md stage1_pilot: a campaign served with --no-enable-prefix-caching needs a bit-identical pilot first
+check_pilot_gate() {
+    (( SHARED_JOBS )) && [[ "$PREFIX_CACHING" == "off" ]] || return 0
+    if [[ ! -f "$PILOT_SUMMARY" ]]; then
+        if [[ "$DRY_RUN" == "1" ]] && has_job determinism; then
+            echo "would check gate stage1_pilot in ${PILOT_SUMMARY} (written by this job's determinism step)"
+            return 0
+        fi
+        die "PREFIX_CACHING=off needs a passed stage1_pilot (research/step0/gates.md), and ${PILOT_SUMMARY} does not" \
+            "exist: run JOB=determinism first, or set PILOT_SUMMARY to its report_summary.json"
+    fi
+    local gate
+    gate="$("$PYTHON" -c "import json,sys; print(json.load(open(sys.argv[1])).get('gate') or '')" "$PILOT_SUMMARY")" \
+        || die "cannot read ${PILOT_SUMMARY}"
+    [[ "$gate" == "pass" ]] || die "PREFIX_CACHING=off: ${PILOT_SUMMARY} says stage1_pilot gate '${gate:-none}', not" \
+        "'pass'; by gates.md no campaign may run with --no-enable-prefix-caching (take the 0.3 branch instead)"
+    echo "Gate stage1_pilot: ${PILOT_SUMMARY} says pass; serving with prefix caching off is allowed"
+}
+has_job determinism || check_pilot_gate   # with determinism in this job, checked again after it ran
+
+# Study 2's prompts first, without the model: they must be the registered prompt set (as run_study2.sh)
+if has_job study2; then
+    run env ACE_REQUEST_LOG_FULL="${ACE_REQUEST_LOG_FULL:-1}" "$PYTHON" -m research.study2.run_study2 \
+        --out "${OUT_ROOT}/study2" --dry_run
+    if [[ "$DRY_RUN" == "0" ]]; then
+        MATCH="$("$PYTHON" -c "import json,sys; print(json.load(open(sys.argv[1])).get('matches_prereg_prompt_set'))" \
+            "${OUT_ROOT}/study2/dry_run/manifest.json")"
+        [[ "$MATCH" == "True" ]] || die "the generated Study 2 prompt set is not the one registered in" \
+            "research/study2/PREREG.md (see ${OUT_ROOT}/study2/dry_run); no server was started"
+    fi
+fi
+
 # Serve the weights already in HF_HOME without contacting the Hugging Face Hub (rate limits killed
 # campaign jobs at startup; offline mode also pins the snapshot recorded in ENV_<job>.txt).
 if [[ -d "${HF_HOME}/hub/models--${MODEL//\//--}/snapshots" ]]; then
@@ -407,7 +588,8 @@ wait_for_free_gpu() {
     local gpu="${CUDA_VISIBLE_DEVICES:-0}" used i
     gpu="${gpu%%,*}"
     for i in $(seq 1 40); do
-        used="$(nvidia-smi -i "$gpu" --query-gpu=memory.used --format=csv,noheader,nounits 2>/dev/null | head -1 | tr -d ' ')"
+        # '|| true': under set -e -o pipefail a missing or failing nvidia-smi must reach the fallback below
+        used="$(nvidia-smi -i "$gpu" --query-gpu=memory.used --format=csv,noheader,nounits 2>/dev/null | head -1 | tr -d ' ' || true)"
         [[ "$used" =~ ^[0-9]+$ ]] || return 0  # no reading: let vLLM decide
         (( used < 2048 )) && return 0
         echo "GPU ${gpu}: ${used} MiB still in use; waiting"
@@ -416,6 +598,7 @@ wait_for_free_gpu() {
 }
 VLLM_PID=""
 VLLM_LOG=""
+SERVED_CACHING=unknown   # enable_prefix_caching as the current server's startup log reported it
 cleanup() { [[ -n "$VLLM_PID" ]] && kill "$VLLM_PID" 2>/dev/null && wait "$VLLM_PID" 2>/dev/null || true; }
 trap cleanup EXIT
 start_vllm() {  # extra flags...; 0 = serving; 1 = died or timed out
@@ -445,6 +628,7 @@ serve() {  # name, on|off: start this job's server and check what it serves
     echo "── vLLM server '${name}': prefix caching ${caching} (log ${VLLM_LOG})"
     if [[ "$DRY_RUN" == "1" ]]; then
         show vllm "${VLLM_ARGS[@]}" ${flags[@]+"${flags[@]}"}
+        SERVED_CACHING=unknown
         return 0
     fi
     : > "$VLLM_LOG"
@@ -468,7 +652,8 @@ serve() {  # name, on|off: start this job's server and check what it serves
     elif [[ "$got" != "$want" ]]; then
         die "asked for prefix caching ${caching} but vLLM reports enable_prefix_caching=${got}"
     fi
-    echo "vLLM online: ${served} (enable_prefix_caching=${got:-unknown}; flags: ${flags[*]:-none})"
+    SERVED_CACHING="${got:-unknown}"
+    echo "vLLM online: ${served} (enable_prefix_caching=${SERVED_CACHING}; flags: ${flags[*]:-none})"
 }
 stop_server() {  # name, metrics file: save the prefix-cache counters, then stop the server
     local name="$1" metrics="$2"
@@ -529,6 +714,7 @@ run_ace_cell() {  # dir, system, end, tickers...
     shift 3
     local flags=(--systems "$system")
     [[ "$system" == "memory_only" || "$system" == "baseline" ]] && flags+=(--no_adaptive_risk)
+    flush_writes "$WRITE_GROUP"   # every check and the server's checks have passed: lock the configs now
     [[ "$DRY_RUN" == "1" ]] || mkdir -p "$dir"
     run "$PYTHON" -m ace_harness.run_monthly "${flags[@]}" --risk_harness_type conviction \
         --fallback_mode equal_weight --max_tokens "$MAX_TOKENS" --initial_capital "$INITIAL_CAPITAL" \
@@ -579,6 +765,7 @@ det_group() {  # server name, on|off, cell names (intra / memory_only / intra)
         if [[ -e "${DET_DIR}/${c}" ]]; then run mv "${DET_DIR}/${c}" "${DET_DIR}/${c}.stale.${stamp}"; fi
     done
     serve "det_${name}" "$caching"
+    WRITE_GROUP=det
     for c in "${cells[@]}"; do
         echo "  [run]  determinism/${c}  ($(det_system "$c"), prefix caching ${caching})"
         run_ace_cell "${DET_DIR}/${c}" "$(det_system "$c")" "$DET_END" "${DET_TICKERS[@]}"
@@ -615,7 +802,13 @@ if (( SHARED_JOBS )); then
     if has_job memlog; then count_todo memlog memory_only; (( TODO == 0 )) || need=1; fi
     if has_job base; then count_todo base baseline; (( TODO == 0 )) || need=1; fi
     if has_job shadows || has_job study2; then need=1; fi
-    if (( need )); then serve shared "$PREFIX_CACHING"; else echo "Every requested cell is finished: no server needed"; fi
+    if (( need )); then
+        check_pilot_gate   # PREFIX_CACHING=off: stage1_pilot must have passed (after this job's pilot, if any)
+        serve shared "$PREFIX_CACHING"
+        WRITE_GROUP=shared
+    else
+        echo "Every requested cell is finished: no server needed"
+    fi
 
     if has_job memlog; then
         echo "── memlog: HARNESS+MEMORY rerun with memory logging"
@@ -635,13 +828,14 @@ if (( SHARED_JOBS )); then
             count_todo memlog memory_only
             (( TODO == 0 )) || die "shadows needs finished memlog cells; ${TODO} are not finished"
         fi
-        run "$PYTHON" -m research.stage1.shadows --stage1 "$OUT_ROOT" --out "${OUT_ROOT}/shadows" "${SCOPE[@]}"
+        flush_writes shared
+        run "$PYTHON" -m research.stage1.shadows --stage1 "$OUT_ROOT" --out "${OUT_ROOT}/shadows" "${SCOPE[@]}" \
+            --prefix_caching "$PREFIX_CACHING" --vllm_log_prefix_caching "$SERVED_CACHING"
         run "$PYTHON" -m research.stage1.analyze_shadows "${OUT_ROOT}/shadows"
     fi
     if has_job study2; then
-        echo "── study2: Reflector outcome-bias factorial (research/study2/PREREG.md)"
-        run env ACE_REQUEST_LOG_FULL="${ACE_REQUEST_LOG_FULL:-1}" "$PYTHON" -m research.study2.run_study2 \
-            --out "${OUT_ROOT}/study2" --dry_run
+        echo "── study2: Reflector outcome-bias factorial (research/study2/PREREG.md; prompts checked above)"
+        flush_writes shared
         run env ACE_REQUEST_LOG_FULL="${ACE_REQUEST_LOG_FULL:-1}" "$PYTHON" -m research.study2.run_study2 \
             --out "${OUT_ROOT}/study2"
         run "$PYTHON" -m research.study2.analyze_study2 "${OUT_ROOT}/study2"
@@ -652,8 +846,10 @@ fi
 # the snapshot each run read (audit tools compare runs by it) and the commit line per run
 if (( CELL_JOBS )) && [[ "$DRY_RUN" == "0" ]] && compgen -G "${SNAP}/*.pkl" >/dev/null; then
     for run in "${RUN_LIST[@]}"; do
+        mkdir -p "${OUT_ROOT}/${run}"
         (cd "$SNAP" && sha256sum -- *.pkl) > "${OUT_ROOT}/${run}/price_cache.sha256"
-        echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) job=${JOB_ID} commit=${COMMIT} risk_tuner=off" >> "${OUT_ROOT}/${run}/COMMIT"
+        echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) job=${JOB_ID} commit=${COMMIT} risk_tuner=off jobs=${JOB// /,}" \
+             "prefix_caching=${PREFIX_CACHING}" >> "${OUT_ROOT}/${run}/COMMIT"
     done
 fi
 echo "STAGE 1 jobs finished: ${JOB}"

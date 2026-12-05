@@ -263,7 +263,18 @@ def make_templates(n=N_TEMPLATES, seed=SEED):
 
 
 def templates_sha256(templates):
+    """Hash of the full templates, full-precision price paths included. The last
+    bits of the paths depend on the CPU's SIMD code path (np.exp), so this is
+    recorded for information only; see templates_key_sha256."""
     return hashlib.sha256(json.dumps(templates, sort_keys=True).encode()).hexdigest()
+
+
+def templates_key_sha256(templates):
+    """Hash of everything a prompt is built from (screener text, decision prices,
+    allocations, return noise, assets, condition, dates), without the
+    full-precision price paths, so it does not depend on the CPU."""
+    keyed = [{k: v for k, v in t.items() if k != "closes"} for t in templates]
+    return hashlib.sha256(json.dumps(keyed, sort_keys=True).encode()).hexdigest()
 
 
 # ------------------------------------------------------------------- cells ---

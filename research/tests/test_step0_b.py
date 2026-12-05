@@ -4,12 +4,15 @@ regime_evidence, power).
     python3 -m research.tests.test_step0_b [--fixture DIR]
 
 Builds a fixture campaign (research.common.fixture, with BASE and the logged
-HARNESS+MEMORY rerun) in a temporary directory unless --fixture points at one,
+HARNESS+MEMORY rerun, the campaign sysdirs in the 2024 log schema:
+legacy_schema=True) in a temporary directory unless --fixture points at one,
 runs every module end to end, and checks the schema, the integrity identities
 (H(p_final) == executed, LambdaHarness(1, on) == executed, the cached harness ==
 LambdaHarness bit for bit), the gap decomposition identity, the Fisher test,
-the feature and variance-component estimators, the bullet parser, and the
-power formulas against Monte Carlo simulation. No GPU, no network.
+the feature and variance-component estimators, the bullet parser, the power
+formulas against Monte Carlo simulation, the gates.md 0.1 run selection,
+memlog pooling, and that incomplete, truncated or unreadable cells are named
+and skipped. No GPU, no network.
 """
 import argparse
 import json
@@ -94,6 +97,14 @@ def test_ladder(fx, out):
     sweep = data["results"]["sweep"]
     assert set(sweep["pooled_memory_minus_twin"]) == {"final|exposure_on", "final|exposure_off", "p1|exposure_on",
                                                       "p1|exposure_off"}
+    # memlog is reported as its own pair but never pooled where memory exists
+    assert "memlog-base" in sweep["memory_minus_twin"] and not any(p.startswith("memlog") for p in sweep["pooled_pairs"])
+    n_pool = sweep["pooled_memory_minus_twin"]["final|exposure_on"]["1"]["n"]
+    assert n_pool == sum(sweep["memory_minus_twin"][p]["final|exposure_on"]["1"]["n"] for p in sweep["pooled_pairs"])
+    # gates.md 0.1 without a 0.1 output: run1 saved a patch, so runs 2-3 are shown alongside
+    al = data["gate"]["outcome"]["alongside"]
+    assert al["runs"] == ["run2", "run3"] and al["without"] == ["run1"] and "Alongside" in data["gate"]["decision"]
+    assert data["results"]["alongside"]["integrity"]["n_ace_decisions"] == integ["n_ace_decisions"] * 2 // 3
     print(f"[ladder] schema, integrity (H(p_final) == executed on {integ['n_ace_decisions']} decisions), "
           f"increments add up, HARNESS fallbacks recovered ({time.time() - t0:.1f}s)")
     return res
@@ -150,7 +161,12 @@ def test_memory(fx, out):
     plc = res["month1_placebo"]
     ref = plc["reference debater-debater_stop"]
     assert ref["n"] == 6 and ref["n_identical"] == 6 and ref["all_same_state"]
-    assert plc["memory-base"]["all_same_state"] and plc["memory_month1_saw_empty_line"]["n_with_empty_line"] == 6
+    assert plc["memory-base"]["all_same_state"]
+    seen = plc["memory_month1_saw_empty_line"]
+    assert (seen["n_logged"], seen["n_with_empty_line"]) in ((0, 0), (6, 6)), seen  # 2024 schema: not logged
+    assert not any(p.startswith("memlog") for p in dec["pooled"]["pairs"]) and "memlog-base" in dec["pairs"]
+    for sysdir, v in res["critic"]["by_system"].items():
+        assert abs(sum(v["direction_mix"].values()) - 1.0) < 1e-12 and v["n_parse_failures"] >= 0
     # (iv) critic: Fisher table recomputed from the raw logs
     tab = {True: [0, 0], False: [0, 0]}
     for cell in C.list_cells(fx):
@@ -214,7 +230,11 @@ def test_lesson(fx, out):
                 bt = b["backtest"][w]
                 assert all((m < "2024-01") == (w == "pre") for m in bt["months"]), "windows do not overlap"
     o = data["gate"]["outcome"]
-    assert o["n_pass_both"] == sum(b["passes_both"] for b in res["bullets"])
+    gate_bullets = [b for b in res["bullets"] if b["in_gate"]]
+    assert o["n_pass_both"] == sum(b["passes_both"] for b in gate_bullets) and o["n_bullets"] == len(gate_bullets)
+    assert all(not b["in_gate"] for b in res["bullets"] if b["cell"].endswith("/memlog"))
+    assert o["n_bullets_not_in_gate"] == res["by_system"]["memlog"]["n"] > 0
+    assert sum(o["n_backtested_by_presample_months"].values()) == res["n_backtested"]
     print(f"[lesson] schema, {res['n_bullets']} bullets, parse rate {res['parse_rate']:.2f}, windows disjoint "
           f"({time.time() - t0:.1f}s)")
 
@@ -256,6 +276,72 @@ def test_parser():
     print(f"[lesson] bullet parser: {len(cases)} rule forms parsed, 5 unparseable forms rejected with reasons")
 
 
+def test_parser_conservative():
+    """Bullets whose rule cannot be read without guessing are unparsed (never
+    a flipped sign, a dropped condition or an inverted exception); SMA lists
+    give one condition per length."""
+    rejected = {
+        # negated actions: the sign is not flipped
+        "When 6M-Mom > 15%, do not trim the position below 10%.": "negated action",
+        "When 6M-Mom > 20%, avoid underweighting the asset.": "negated action",
+        "When 6M-Mom > 20% and 1M-Mom < 0%, avoid reducing the position.": "negated action",
+        "When 1M-Mom is negative but 6M-Mom > 20%, maintain the position rather than cutting it.": "negated action",
+        "Assets with 6M-Mom > 20% should be held at no less than 10%, not cut.": "negated action",
+        "Do not add to positions with 6M-Mom < 0": "negated action",
+        # quantities the screener does not show
+        "Composite momentum > 15% with price above both 50d and 200d SMA justified a larger position":
+            "condition on a non-screener metric",
+        "When drawdown exceeds 10% and price is below the 50d-SMA, cut the position.":
+            "threshold on an unsupported quantity",
+        "RSI > 70 with 1M-Mom > 15% signals overbought: trim.": "condition on a non-screener metric",
+        "Momentum above 20% with price above the 200d-SMA justifies overweighting.":
+            "threshold on an unsupported quantity",
+        "Strong momentum names above the 200d-SMA deserve a larger weight": "condition on a non-screener metric",
+        # exception clauses
+        "Reduce weight in assets with 1M-Vol above 50% unless 6M-Mom exceeds 40%.": "exception clause",
+        "Overweight assets with 6M-Mom > 20% even when 1M-Vol exceeds 40%.": "exception clause",
+        "Trim positions with 1M-Mom > 15%, except when 6M-Mom is above 30%.": "exception clause",
+        # distance from an SMA, a negated condition, an SMA length on its own
+        "Price more than 15% above the 200d-SMA signals overextension; trim.": "SMA distance threshold",
+        "Overweight when price is above the 200d-SMA by more than 10%": "SMA distance threshold",
+        "When price is not above the 200d-SMA, cut": "negated condition",
+        "Trim when price breaks the 50d low and sits below the 200d-SMA": "SMA length without an SMA",
+    }
+    for text, reason in rejected.items():
+        rule, got = LB.parse_bullet(text)
+        assert rule is None and got.startswith(reason), (text, got)
+    parsed = {
+        "Price above both 50d and 200d SMA with 6M-Mom > 15% justified a larger position":
+            ([("6M-Mom", ">", 15.0), ("SMA50", "above", None), ("SMA200", "above", None)], +1),
+        "When price is above the 50- and 200-day moving averages, increase the weight":
+            ([("SMA50", "above", None), ("SMA200", "above", None)], +1),
+        "Overweight names trading above their 50/200-day SMA": ([("SMA50", "above", None), ("SMA200", "above", None)],
+                                                               +1),
+        "Avoid assets with 1M-Vol > 50%": ([("1M-Vol", ">", 50.0)], -1),
+        "Raise cash above 20% when 6M-Mom < -10%": ([("6M-Mom", "<", -10.0)], -1),
+        "When 1M-Mom > 10% over 3 months of gains, add": ([("1M-Mom", ">", 10.0)], +1),
+    }
+    for text, (conds, direction) in parsed.items():
+        rule, reason = LB.parse_bullet(text)
+        assert rule is not None, (text, reason)
+        assert {(c["field"], c["op"], c.get("value")) for c in rule["conditions"]} == set(conds), (text, rule)
+        assert rule["direction"] == direction, text
+    print(f"[lesson] parser is conservative: {len(rejected)} negated, exception, unsupported-metric and SMA-distance "
+          f"forms unparsed; {len(parsed)} SMA-list and size-target forms parsed")
+
+
+def test_citation_patterns():
+    cases = (("ASSET_B trades above 200d-SMA, so keep it", False, False),
+             ("1M-Vol of 45% exceeds the 35% threshold", True, True),
+             ("6M-Mom is -8% yet allocated 20%", False, True),
+             ("Over 3 months the asset gained", False, False),
+             ("cut ASSET_C: 1M-Vol > 35%", True, False))
+    for text, thr, val in cases:
+        assert bool(MM.THRESHOLD_RE.search(text)) == thr and bool(MM.METRIC_VALUE_RE.search(text)) == val, text
+    assert MM.BULLET_ID_RE.search("as [mom-00012] says") and not MM.BULLET_ID_RE.search("[ab-123]")
+    print("[memory] citation patterns: thresholds exclude SMA lengths and time spans, allow an article; metric values")
+
+
 def test_screener_fields(fx):
     camp = L.Campaign(fx)
     cell = [c for c in camp.cells if c.kind == "ace"][0]
@@ -286,6 +372,14 @@ def test_regime(fx, out):
     res = data["results"]
     assert not res["missing"], res["missing"]
     assert "debater-debater_stop" in res["pairs"] and "memory pooled" in res["pairs"]
+    firsts = [n for n in res["pairs"] if res["pairs"][n]["kind"] == "twin"]
+    first_per_sys = {}
+    for n in firsts:
+        first_per_sys.setdefault(n.split("-")[0], n)
+    expect = sum(res["pairs"][n]["n"] for s_, n in first_per_sys.items() if s_ != "memlog")
+    assert res["pairs"]["memory pooled"]["n"] == expect, "memlog is not pooled where memory exists"
+    assert res["multiplicity"]["n_slope_tests"] > 7 and "exploratory" in res["multiplicity"]["status"]
+    assert all("q_bh_wcb" in v for v in res["pairs"]["memory-base"]["slopes"].values())
     plc = res["pairs"]["debater-debater_stop"]["slopes"]
     assert all(s.get("p_wcb") is not None and s.get("p_perm") is not None for s in plc.values())
     assert data["gate"]["outcome"]["placebo_rejection_rate"] == np.mean([s["p_wcb"] < 0.05 for s in plc.values()])
@@ -402,8 +496,106 @@ def test_no_base(tmp):
     assert pair["n"] == 22 and pair["max_identity_error"] < 1e-12
     reg = check_schema(out, "0.6_regimes")
     assert reg["results"]["mde"]["pair"] == "memory-harness"
+    # explicit --exclude_runs: suffixed ids, the rule still quoted from the base heading
+    for mod, cid, extra in ((L, "0.4_ladder", ["--boot", str(B)]), (MM, "0.5_memory", ["--boot", str(B), "--perm", str(PERM)]),
+                            (LB, "0.5b_lesson_backtest", [])):
+        assert mod.main(["--campaign", fx, "--out", out, "--exclude_runs", "run1"] + extra) == 0
+        d = check_schema(out, cid + "_excl_run1")
+        assert d["gate"]["outcome"]["runs"] == ["run2"] and "alongside" not in d["gate"]["outcome"]
+    # a 0.1 verdict 'exclude' removes run1 from the primary numbers
+    with open(os.path.join(out, "0.1_integrity.json"), "w") as f:
+        json.dump({"check": "0.1_integrity", "gate": {"outcome": {"run1": {"verdict": "exclude"},
+                                                                  "run2": {"verdict": "clean"}}}}, f)
+    d = MM.run(fx, out, boot=B, n_perm=PERM)
+    assert d["gate"]["outcome"]["runs"] == ["run2"] and d["results"]["decomposition"]["pairs"]["memory-harness"]["n"] == 11
     print("[no BASE] HARNESS+MEMORY is paired with the ReAct HARNESS cell (rebuilt proposals in the sweep, "
-          "logged-only sensitivity without it)")
+          "logged-only sensitivity without it); --exclude_runs ids and the 0.1 'exclude' verdict")
+
+
+def _cell_file(root, run, uni, sysdir, suffix):
+    import glob
+    return glob.glob(os.path.join(root, run, uni, sysdir, f"*{suffix}"))[0]
+
+
+def test_unusable_cells(fx, tmp):
+    """A cell rerun in place (manifest 'running', decisions cut short, stale
+    results.json), a cell whose decisions.jsonl lost records, and a cell whose
+    file cannot be parsed are named and skipped; the features and the EW/H(EW)
+    path of their universe come from ASSET_ORDER and the ace prices anyway."""
+    dmg = os.path.join(tmp, "damaged")
+    shutil.copytree(fx, dmg)
+    path = _cell_file(dmg, "run2", "mag7", "adap", "_decisions.jsonl")
+    lines = open(path).read().splitlines()
+    with open(path, "w") as f:
+        f.write("\n".join(lines[:5]) + "\n")
+    path = _cell_file(dmg, "run2", "mag7", "adap", "_manifest.json")
+    man = json.load(open(path))
+    man["status"] = "running"
+    json.dump(man, open(path, "w"))
+    path = _cell_file(dmg, "run3", "mag7", "dual", "_decisions.jsonl")
+    lines = open(path).read().splitlines()
+    with open(path, "w") as f:
+        f.write("\n".join(lines[:7]) + "\n")
+    path = _cell_file(dmg, "run1", "mag7", "memory", "_decisions.jsonl")
+    raw = open(path, "rb").read()
+    open(path, "wb").write(raw[:-100])
+    camp = L.Campaign(dmg)
+    for key in (("run2", "mag7", "adap"), ("run3", "mag7", "dual"), ("run1", "mag7", "memory")):
+        assert camp.rows(camp.find(*key)) == [], key
+    text = " | ".join(camp.missing)
+    assert "run2/mag7/adap: incomplete cell (manifest status 'running'); skipped" in text
+    assert "run3/mag7/dual: logged decisions (7" in text and "run1/mag7/memory: files cannot be loaded" in text
+    assert all(len(camp.rows(c)) == 11 for c in camp.cells
+               if c.key not in {("run2", "mag7", "adap"), ("run3", "mag7", "dual"), ("run1", "mag7", "memory")})
+    ft = RE.FeatureTable(camp, 0)
+    assert len(ft.formation_dates("mag7")) == 11 and ft.at("mag7", "2024-03-01")["DISP"] is not None
+    assert L.path_ladder(camp)["run1/mag7"]["EW"] is not None
+    # an unfinished cell's playbook is not read as final
+    win = LB._Windows(camp)
+    cells = {b["cell"] for b in LB.collect_bullets(camp, win)}
+    assert "run2/mag7/adap" not in cells and "run1/mag7/memory" not in cells and "run2/mag7/memory" in cells
+    # 0 replayable ace decisions is not a passed integrity check
+    noace = os.path.join(tmp, "noace")
+    shutil.copytree(fx, noace, ignore=shutil.ignore_patterns("ace__*.pkl"))
+    out = os.path.join(tmp, "out_noace")
+    res = L.run(noace, out, boot=B)
+    integ = res["results"]["integrity"]
+    assert integ["n_ace_decisions"] == 0 and integ["passed"] is None
+    assert res["gate"]["outcome"]["integrity_H_pfinal_equals_exec"] is None
+    assert "Integrity: not checked: no ace decisions could be replayed" in res["gate"]["decision"]
+    check_schema(out, "0.4_ladder")
+    print("[robustness] incomplete, truncated and unreadable cells are named and skipped; features and EW paths "
+          "need no cell file; 0 replayed decisions is 'not checked', not a pass")
+
+
+def test_select_runs(fx, tmp):
+    """gates.md 0.1: 'exclude' leaves the primary numbers, 'keep_flagged' and
+    'unverifiable' are dropped for the variant shown alongside."""
+    camp = L.Campaign(fx)
+    out = os.path.join(tmp, "sel")
+    os.makedirs(out)
+
+    def verdicts(**v):
+        with open(os.path.join(out, "0.1_integrity.json"), "w") as f:
+            json.dump({"check": "0.1_integrity", "gate": {"outcome": {r: {"verdict": x} for r, x in v.items()}}}, f)
+
+    sel = L.select_runs(camp, out)  # no 0.1 output: run1 saved a git_diff patch
+    assert sel["primary"] == ["run1", "run2", "run3"] and sel["alongside"] == ["run2", "run3"]
+    verdicts(run1="keep_flagged", run2="clean", run3="clean")
+    sel = L.select_runs(camp, out)
+    assert sel["primary"] == ["run1", "run2", "run3"] and sel["alongside"] == ["run2", "run3"]
+    verdicts(run1="exclude", run2="clean", run3="clean")
+    sel = L.select_runs(camp, out)
+    assert sel["primary"] == ["run2", "run3"] and sel["alongside"] is None and sel["excluded"] == ["run1"]
+    verdicts(run1="unverifiable", run2="keep_flagged", run3="clean")
+    sel = L.select_runs(camp, out)
+    assert sel["primary"] == ["run1", "run2", "run3"] and sel["alongside"] == ["run3"]
+    verdicts(run1="clean", run2="clean", run3="clean")
+    assert L.select_runs(camp, out)["alongside"] is None
+    sel = L.select_runs(camp, out, exclude_runs=("run1",))
+    assert sel["primary"] == ["run2", "run3"] and sel["alongside"] is None
+    assert L.variant_suffix(("run1",)) == "_excl_run1" and L.variant_suffix(()) == ""
+    print("[runs] gates.md 0.1 run selection: exclude, keep_flagged, unverifiable, no 0.1 output, --exclude_runs")
 
 
 def test_missing_files(fx, tmp):
@@ -480,6 +672,30 @@ def test_power_formulas():
           f"(nominal 0.80); clustered-SE size {rej0 / 600:.3f}")
 
 
+def test_same_state_components():
+    """The month split of 0.7's d12 recovers simulated month and per-decision SDs (unbalanced months)."""
+    rng = np.random.default_rng(8)
+    sm, se_ = 0.4, 2.5
+    n_m = rng.integers(15, 30, 11)
+    est = []
+    for _ in range(600):
+        means, resid = [], []
+        for n in n_m:
+            x = rng.normal(0, sm) + rng.normal(0, se_, n)
+            means.append(x.mean())
+            resid += list(x - x.mean())
+        within = math.sqrt(np.sum(np.square(resid)) / (n_m.sum() - len(n_m)))
+        mc = {"sd_between_months": float(np.std(means, ddof=1)), "sd_within_months": within,
+              "month_n": {f"m{i}": int(n) for i, n in enumerate(n_m)}}
+        s_m, s_e, info = P.same_state_components(mc)
+        est.append((info["var_month_untruncated"], s_e ** 2))
+    v_m, v_e = np.mean(est, axis=0)  # unbiased before the truncation at 0
+    assert abs(v_m - sm ** 2) < 0.15 * sm ** 2 and abs(v_e - se_ ** 2) < 0.02 * se_ ** 2, (v_m, v_e)
+    assert P.same_state_components({}) is None
+    print(f"[power] same-state month split recovers month variance {v_m:.3f} (true {sm ** 2:.3f}) and per-decision "
+          f"variance {v_e:.2f} (true {se_ ** 2:.2f})")
+
+
 def test_noninferiority_and_budget():
     rng = np.random.default_rng(7)
     design = P.study4_design()
@@ -539,15 +755,42 @@ def test_power_cli(tmp):
     assert "keep 8 universes" in res["gate"]["decision"]
     write("0.7_same_state_noise.json", {"check": "0.7_same_state_noise",
                                         "gate": {"outcome": {"sigma_shadow_pp": 2.0}}, "results": {}})
-    res = P.run(src)
-    assert res["gate"]["outcome"]["scenario"] == "0.7_same_state"
+    res = P.run(src)  # no month split in 0.7: sigma_shadow plus 0.6's month term (a fallback, not a bound)
+    assert res["gate"]["outcome"]["scenario"] == "0.7_sigma_shadow_plus_0.6_month"
     assert res["gate"]["outcome"]["inputs"] == {"sigma_month": 0.3, "sigma_e": 2.0, "sigma_stream": 0.0,
                                                 "sigma_universe": 0.0}
+    month_n = {f"2024-{m:02d}": 20 + m for m in range(2, 13)}
+    write("0.7_same_state_noise.json", {"check": "0.7_same_state_noise",
+                                        "gate": {"outcome": {"sigma_shadow_pp": 2.0}},
+                                        "results": {"month_clustered": {"sd_between_months": 0.6,
+                                                                        "sd_within_months": 1.9,
+                                                                        "month_n": month_n}}})
+    res = P.run(src)  # both components from 0.7: the month variance is not counted twice
+    sm = math.sqrt(0.6 ** 2 - np.mean([1.9 ** 2 / n for n in month_n.values()]))
+    o = res["gate"]["outcome"]
+    assert o["scenario"] == "0.7_same_state" and abs(o["inputs"]["sigma_month"] - sm) < 1e-12
+    assert o["inputs"]["sigma_e"] == 1.9 and abs(o["mde_pp"] - P.heldout_mde(sm, 1.9)["mde"]) < 1e-12
+    assert abs(o["mde_pp_at_10_universes"] - P.heldout_mde(sm, 1.9, n_universes=10)["mde"]) < 1e-12
+    assert "0.7_sigma_shadow_plus_0.6_month" in o["mde_pp_other_scenarios"]
     write("0.1_integrity.json", {"check": "0.1_integrity", "gate": {"outcome": {"run1": {"verdict": "exclude"},
                                                                                  "run2": {"verdict": "clean"}}}})
     res = P.run(src)
     assert res["results"]["measured"]["regime_file"] == "0.6_regimes_excl_run1.json"
-    assert res["gate"]["outcome"]["inputs"]["sigma_month"] == 0.9 and "add the next 2 baskets" in res["gate"]["decision"]
+    assert res["results"]["scenarios"]["0.6_path_level"]["inputs"]["sigma_month"] == 0.9
+    os.remove(os.path.join(src, "0.7_same_state_noise.json"))
+    res = P.run(src)
+    assert res["gate"]["outcome"]["scenario"] == "0.6_path_level" and "add the next 2 baskets" in res["gate"]["decision"]
+    assert "with 10 universes the MDE is" in res["gate"]["decision"]
+    assert "regime_variant" not in res["gate"]["outcome"]
+    # 0.1 could not apply its rule to run1: the 0.6 variant is undetermined (report.UNDETERMINED_PRIMARY);
+    # all runs are used provisionally and the decision says so
+    write("0.1_integrity.json", {"check": "0.1_integrity", "gate": {"outcome": {
+        "run1": {"verdict": "unverifiable"}, "run2": {"verdict": "keep"}}}})
+    res = P.run(src)
+    assert res["results"]["measured"]["regime_file"] == "0.6_regimes.json"
+    assert any("primary 0.6 variant undetermined" in n for n in res["results"]["measured"]["notes"])
+    assert "undetermined" in res["gate"]["outcome"]["regime_variant"]
+    assert "provisional" in res["gate"]["decision"] and "read by hand" in res["gate"]["decision"]
     assert P.main(["--out", os.path.join(tmp, "pw2"), "--from", src, "--campaign", "unused"]) == 0
     check_schema(os.path.join(tmp, "pw2"), "power")
     print("[power] CLI reads 0.6 (primary variant chosen by 0.1) and 0.7 outputs; gate decision follows the MDE")
@@ -555,11 +798,15 @@ def test_power_cli(tmp):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--fixture", help="existing fixture campaign built with systems incl. base and memlog")
+    ap.add_argument("--fixture", help="existing fixture campaign built with systems incl. base and memlog "
+                                      "(legacy_schema=True, as the default build)")
     args = ap.parse_args()
     t0 = time.time()
     test_fisher_known()
     test_parser()
+    test_parser_conservative()
+    test_citation_patterns()
+    test_same_state_components()
     test_decomposition_identity_synthetic()
     test_features_synthetic()
     test_variance_components()
@@ -570,7 +817,7 @@ def main():
         fx = args.fixture
         if not fx:
             fx = os.path.join(tmp, "campaign")
-            meta = F.build_fixture(fx, systems=SYSTEMS)
+            meta = F.build_fixture(fx, systems=SYSTEMS, legacy_schema=True)
             print(f"[fixture] built {len(C.list_cells(fx))} cells in {meta['seconds']}s")
         out = os.path.join(tmp, "out")
         test_ladder(fx, out)
@@ -582,6 +829,8 @@ def main():
         P.main(["--out", out, "--campaign", fx])
         check_schema(out, "power")
         test_power_cli(tmp)
+        test_select_runs(fx, tmp)
+        test_unusable_cells(fx, tmp)
         test_missing_files(fx, tmp)
         test_no_base(tmp)
     print(f"ALL research.step0 b TESTS PASSED ({time.time() - t0:.0f}s)")

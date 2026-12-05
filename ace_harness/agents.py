@@ -468,7 +468,7 @@ Proposed target allocations: {proposed_allocations}"""
     def post_task_reflect(self, decision_date, next_date, executed_allocations,
                            decision_prices, realized_prices, playbook_text=None, decision_screener_text=None,
                            candidate_lessons=None, probation_text=None, bullet_check_cap=None,
-                           return_framing="absolute"):
+                           return_framing="absolute", screener_asof=None):
         """candidate_lessons / probation_text / bullet_check_cap are used only by
         ADAP-v2; with their defaults the prompt is byte-identical to before.
           candidate_lessons: lessons the critic nominated on decision_date, before
@@ -478,7 +478,12 @@ Proposed target allocations: {proposed_allocations}"""
           return_framing: "absolute" (default, the production prompt, unchanged)
             or "relative" (research/study2 only): the user message shows each
             asset's return minus the equal-weight mean of all shown returns, in
-            percentage points. The system prompt is the same in both modes."""
+            percentage points. The system prompt is the same in both modes.
+          screener_asof: the date whose closes the decision screener was built
+            from (MarketUniverse.info_date(decision_date)). None, or a value equal
+            to decision_date (the default info lag 0), keeps the prompt
+            byte-identical. At info lag > 0 the screener block names that date
+            instead of calling it the decision date."""
         if return_framing not in ("absolute", "relative"):
             raise ValueError("return_framing must be 'absolute' or 'relative'")
         realized_return_pct = {}
@@ -488,9 +493,13 @@ Proposed target allocations: {proposed_allocations}"""
                 realized_return_pct[asset] = round((exit_price - entry_price) / entry_price * 100.0, 2)
 
         memory_block = f"\n\nExisting experience memory (these exact bullets were shown to the Solver for this decision):\n{playbook_text}\n" if playbook_text else ""
+        lagged_asof = screener_asof is not None and str(screener_asof) != str(decision_date)
         screener_block = (
-            f"\n\nMarket screener AS OF the decision date ({decision_date}), i.e. the exact numbers "
-            f"the Solver had available when it made this call:\n{decision_screener_text}\n"
+            (f"\n\nMarket screener AS OF {screener_asof} (the information date of the {decision_date} decision), "
+             f"i.e. the exact numbers the Solver had available when it made this call:\n{decision_screener_text}\n"
+             if lagged_asof else
+             f"\n\nMarket screener AS OF the decision date ({decision_date}), i.e. the exact numbers "
+             f"the Solver had available when it made this call:\n{decision_screener_text}\n")
             if decision_screener_text else ""
         )
         probation_block = (

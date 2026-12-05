@@ -99,6 +99,7 @@ def test_gates_and_report_helpers(tmp):
     assert "1.4 pp/month" in rules["0.7_same_state_noise"] and "0.5 pp L1" in text
     assert "at least 90%" in rules["0.2_fallbacks"] and "above 20%" in rules["0.2_fallbacks"]
     assert "0.30 pp/month" in rules["power"] and "1.96 x SD(p) / sqrt(n)" in rules["stage1_base"]
+    assert "A3 vs A4" in rules["stage1_pilot"] and "BASE cell twice" not in rules["stage1_pilot"]
     assert R.gate_rule("0.6_regimes_lag1") == R.gate_rule("0.6_regimes")
     assert R.gate_rule("0.6_regimes_excl_run1") == R.gate_rule("0.6_regimes")
     assert R.gate_rule("no_such_check") == R.MISSING_RULE
@@ -108,6 +109,7 @@ def test_gates_and_report_helpers(tmp):
     assert R.rule_quoted({"a": rules["0.5_memory"].split("\n")[0]}, "0.5_memory")
     assert not R.rule_quoted("If sigma is large, add streams.", "0.7_same_state_noise")
     assert R._demote("# a\n## b\ntext") == "## a\n### b\ntext" and R._demote("## a\nx") == "## a\nx"
+    assert R._demote("## 0.4_ladder: t\nx\n## sub\n### deeper") == "## 0.4_ladder: t\nx\n### sub\n### deeper"
     j = R.jsonable({"x": np.float64("nan"), "y": np.int64(3), "z": (1, 2), "w": {2, 1}, "b": np.bool_(True),
                     "inf": float("inf"), "arr": np.array([1.5, 2.5])})
     assert j == {"x": None, "y": 3, "z": [1, 2], "w": [1, 2], "b": True, "inf": None, "arr": [1.5, 2.5]}
@@ -122,18 +124,28 @@ def test_gates_and_report_helpers(tmp):
                                             "the sign flips to (-)")]
     fake[0][1]["gate"]["outcome"]["run1"]["verdict"] = "keep_flagged"
     assert R.primary_regime_variant(fake) == "0.6_regimes"
+    fake[0][1]["gate"]["outcome"]["run1"]["verdict"] = "unverifiable"
+    assert R.primary_regime_variant(fake) == R.UNDETERMINED_PRIMARY
     assert R.decision_parts({"a": "n=3: do y."}) == {"a": "do y"} and R.decision_parts("keep it.") == {"": "keep it"}
-    # a report over one check and one failed module
+    # a report over two checks and two failed modules, one of which left a JSON behind
     out = os.path.join(tmp, "report_unit")
     R.write_check(out, "0.7_same_state_noise", "t", {"x": 1.0}, "keep", {"campaign": "/c"}, ["body"])
+    R.write_check(out, "0.1_integrity", "i", {"run1": {"verdict": "unverifiable"}}, "read by hand", {"campaign": "/c"},
+                  ["body"])
+    R.write_check(out, "0.6_regimes", "r", {}, "Placebo: x: y.", {"campaign": "/c"}, ["body"])
     os.makedirs(os.path.join(out, "errors"))
-    with open(os.path.join(out, "errors", "power.log"), "w") as f:
-        f.write("Traceback\nValueError: boom\n")
+    for name in ("power", "same_state_noise"):
+        with open(os.path.join(out, "errors", name + ".log"), "w") as f:
+            f.write("Traceback\nValueError: boom\n")
     path = R.build_report(out)
     with open(path) as f:
         rep = f.read()
     assert "Campaign: `/c`" in rep and "| 0.7_same_state_noise |" in rep and "## 0.7_same_state_noise: t" in rep
     assert "`power` (power)" in rep and "ValueError: boom" in rep
+    row = [ln for ln in rep.splitlines() if ln.startswith("| 0.7_same_state_noise |")][0]
+    assert "FAILED in this run (see errors/same_state_noise.log)" in row, row
+    assert "FAILED" not in [ln for ln in rep.splitlines() if ln.startswith("| 0.1_integrity |")][0]
+    assert "Primary 0.6 variant (gates.md 0.6, from 0.1's verdict on run1): undetermined: 0.1 could not" in rep
     print("[report] gates.md rules, helpers, report layout")
 
 
@@ -149,6 +161,8 @@ def test_integrity(fx, meta, tmp):
     assert oc["run1"] == {"verdict": "keep_flagged", "run_code_touched": [], "files_touched": ["run_run1_refresh.sh"]}
     assert oc["run2"]["verdict"] == "clean" and oc["run3"]["verdict"] == "clean"
     assert data["gate"]["decision"].startswith("Keep run1, flagged"), data["gate"]["decision"]
+    assert "run1's patches also touch, to read by hand: run_run1_refresh.sh" in data["gate"]["decision"]
+    assert pr_jobs(data, "run1") == {"1700001": {"cells": 14, "dirty": 14}}
     pr = data["results"]["per_run"]
     assert pr["run1"]["order_kind"] == "canonical" and pr["run2"]["order_kind"] == "shuffled"
     assert pr["run1"]["manifests"]["git_dirty"] == {"True": 14} and pr["run2"]["manifests"]["git_dirty"] == {"False": 14}
@@ -160,12 +174,35 @@ def test_integrity(fx, meta, tmp):
     patch = pr["run1"]["patches"]["1700001"]["files"]["run_run1_refresh.sh"]
     assert patch["lines"] == ["-#SBATCH --time=72:00:00", "+#SBATCH --time=24:00:00"]
 
-    # planted: a run-code patch (exclude) and a dirty run with no patch (unverifiable)
+    # planted: a run-code patch (exclude), a dirty run with no patch (unverifiable), a dirty job without a
+    # patch next to another job's harmless patch (unverifiable), and a rename of a run-code file (exclude)
     camp = os.path.join(tmp, "integ_campaign")
     unis = set(meta["universes"])
     shutil.copytree(os.path.join(fx, "run1"), os.path.join(camp, "run1"), ignore=lambda d, names: unis & set(names))
     shutil.copytree(os.path.join(fx, "run2"), os.path.join(camp, "run2"),
                     ignore=lambda d, names: (unis - {"mag7"}) & set(names))
+    shutil.copytree(os.path.join(fx, "run1"), os.path.join(camp, "run3"),
+                    ignore=lambda d, names: (unis - {"mag7"}) & set(names))
+    shutil.copytree(os.path.join(fx, "run3"), os.path.join(camp, "run4"), ignore=lambda d, names: unis & set(names))
+    man = C.Cell(camp, "run3", "mag7", "debater").files["manifest"]
+    with open(man) as f:
+        m = json.load(f)
+    m["env"]["SLURM_JOB_ID"] = "1600000"  # an earlier job of the refresh run; git_dirty stays true
+    with open(man, "w") as f:
+        json.dump(m, f)
+    with open(os.path.join(camp, "run4", "git_diff_1700004.patch"), "w") as f:
+        f.write("diff --git a/ace_harness/memory.py b/ace_harness/memory_v1.py\nsimilarity index 95%\n"
+                "rename from ace_harness/memory.py\nrename to ace_harness/memory_v1.py\n"
+                "--- a/ace_harness/memory.py\n+++ b/ace_harness/memory_v1.py\n@@ -1,2 +1,2 @@\n--- old dashes\n"
+                "+++ new dashes\n"
+                'diff --git "a/ReAct/my file.py" "b/ReAct/my file.py"\nnew file mode 100644\n--- /dev/null\n'
+                '+++ "b/ReAct/my file.py"\n@@ -0,0 +1 @@\n+x = 1\n'
+                "diff --git a/ReAct/data/helper.py b/ReAct/data/helper.py\n--- a/ReAct/data/helper.py\n"
+                "+++ b/ReAct/data/helper.py\n@@ -1 +1 @@\n-a\n+b\n")
+    parsed = I.parse_patch(os.path.join(camp, "run4", "git_diff_1700004.patch"))
+    assert parsed["ace_harness/memory_v1.py"] == {"paths": ["ace_harness/memory.py", "ace_harness/memory_v1.py"],
+                                                  "lines": ["--- old dashes", "+++ new dashes"]}, parsed
+    assert parsed["ReAct/my file.py"]["lines"] == ["+x = 1"] and "ReAct/data/helper.py" in parsed
     with open(os.path.join(camp, "run1", "git_diff_999.patch"), "w") as f:
         f.write("diff --git a/ace_harness/agents.py b/ace_harness/agents.py\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n"
                 "diff --git a/ReAct/noharness.py b/ReAct/noharness.py\n--- a/y\n+++ b/y\n@@ -1 +1 @@\n-c\n+d\n"
@@ -186,7 +223,7 @@ def test_integrity(fx, meta, tmp):
     os.rename(os.path.join(deb, default), os.path.join(deb, "monthly_intra_b_results.json"))
     problems = []
     cells = R.list_cells_safe(camp, problems)
-    assert len(cells) == 9 and len(problems) == 1 and problems[0].startswith("run2/mag7/debater: skipped"), problems
+    assert len(cells) == 19 and len(problems) == 1 and problems[0].startswith("run2/mag7/debater: skipped"), problems
     out2 = os.path.join(tmp, "out_integrity2")
     data = run_mod("integrity", camp, out2)
     assert any("run2/mag7/debater: skipped" in p for p in data["results"]["per_run"]["run2"]["manifests"]["problems"])
@@ -195,16 +232,39 @@ def test_integrity(fx, meta, tmp):
     assert oc["run1"]["run_code_touched"] == ["ReAct/noharness.py", "ace_harness/agents.py"], oc
     p = data["results"]["per_run"]["run1"]["patches"]["999"]
     assert p["other_code_touched"] == ["ace_harness/llm_client.py"]
-    assert oc["run2"]["verdict"] == "unverifiable"
+    assert oc["run2"]["verdict"] == "unverifiable" and oc["run2"]["dirty_jobs_without_patch"] == {"1700002": 6}
+    assert oc["run3"]["verdict"] == "unverifiable", oc["run3"]
+    assert oc["run3"]["dirty_jobs_without_patch"] == {"1600000": 1}, oc["run3"]
+    assert pr_jobs(data, "run3") == {"1700001": {"cells": 6, "dirty": 6}, "1600000": {"cells": 1, "dirty": 1}}
+    assert oc["run4"]["verdict"] == "exclude" and oc["run4"]["run_code_touched"] == [
+        "ReAct/my file.py", "ace_harness/memory.py"], oc["run4"]
+    files4 = data["results"]["per_run"]["run4"]["patches"]["1700004"]["files"]
+    assert files4["ace_harness/memory_v1.py"]["also_named"] == ["ace_harness/memory.py"]
+    assert files4["ReAct/data/helper.py"]["class"] == "other_code"
     dec = data["gate"]["decision"]
-    assert dec.startswith("Exclude run1 from all 2024 inference") and "cannot be applied to run2" in dec, dec
+    assert dec.startswith("Exclude run1, run4 from all 2024 inference") and "cannot be applied to run2" in dec, dec
+    assert "run3 (job 1600000 (1 dirty manifest(s): mag7/debater), no patch saved)" in dec, dec
+    assert "run3's patches also touch, to read by hand: run_run1_refresh.sh" in dec, dec
     for path, kind in (("ace_harness/agents.py", "run_code"), ("ace_harness/engine_monthly.py", "run_code"),
-                       ("ReAct/plot.py", "run_code"), ("ace/agents.py", "other_code"),
+                       ("ReAct/plot.py", "run_code"), ("./ReAct/noharness.py", "run_code"),
+                       ("ReAct/sub/x.py", "other_code"), ("ace/agents.py", "other_code"),
                        ("ace_harness/tests/test_core.py", "other_code"), ("ace_harness/llm_client.py", "other_code"),
                        ("run_run1_refresh.sh", "other"), ("ReAct/data/x.json", "other")):
         assert I.classify_file(path) == kind, (path, I.classify_file(path))
-    print("[0.1] run1 patch touches no run code (keep, flagged); planted run-code patch excluded; dirty run "
-          "without a patch unverifiable")
+    # a kept run whose patch also touches other code names it in the decision
+    res = {"runs": ["run1"], "verdicts": {"run1": ("keep_flagged", "")},
+           "per_run": {"run1": {"patches": {"1": {"files": {"ace_harness/llm_client.py": {}}, "run_code_touched": [],
+                                                  "other_code_touched": ["ace_harness/llm_client.py"],
+                                                  "other_touched": []}},
+                                "manifests": {"by_job": {}}}}}
+    assert "to read by hand: ace_harness/llm_client.py (code)" in I.decide(res)[1]
+    print("[0.1] run1 patch touches no run code (keep, flagged); planted run-code patch and run-code rename "
+          "excluded; dirty run without a patch, and a dirty job without its own patch, unverifiable")
+
+
+def pr_jobs(data, run):
+    return {j: {"cells": v["cells"], "dirty": v["dirty"]}
+            for j, v in data["results"]["per_run"][run]["manifests"]["by_job"].items()}
 
 
 # ---------------------------------------------------------------------------
@@ -323,6 +383,21 @@ def test_divergence_units():
     b[0]["executed"] = p2
     res = D.compare_pair(spec, {"decisions": a}, {"decisions": b})
     assert res["levels"]["executed"]["class"] == "by_design" and res["levels"]["any"] is None
+    # ... but not when both cells submitted the same compared round (only the terminal review was skipped)
+    b = json.loads(json.dumps(a))
+    b[0]["rounds"][2] = {"round": 3, "allocations": p3, "reviewed": False}
+    b[0]["executed"] = {"ASSET_A": 51.0, "ASSET_B": 49.0, "CASH": 0.0}
+    res = D.compare_pair(spec, {"decisions": a}, {"decisions": b})
+    lv = res["levels"]["executed"]
+    assert lv["class"] == "identical_history" and lv["inputs"]["risk_params"] and res["levels"]["any"] == lv, lv
+    assert res["by_design"][0]["date"] == "2024-02-01"
+    # governance.submitted_round decides which round was executed (r1 fallback vs last round: by design)
+    b = json.loads(json.dumps(a))
+    b[0]["rounds"][2] = {"round": 3, "allocations": p3, "reviewed": False}
+    b[0]["governance"] = {"submitted_round": 1}
+    b[0]["executed"] = p1
+    res = D.compare_pair(spec, {"decisions": a}, {"decisions": b})
+    assert res["levels"]["executed"]["class"] == "by_design" and res["levels"]["any"] is None, res["levels"]
 
     # remo vs autogov: memory not logged after histories differ -> undetermined; logged and equal -> history_dependent
     spec_m = D.PAIR_SPECS[1]
@@ -344,6 +419,20 @@ def test_divergence_units():
     assert res["levels"]["round1"]["class"] == "history_dependent", res["levels"]["round1"]
     b[1]["playbook_snapshot"] = "other"
     assert D.compare_pair(spec_m, {"decisions": a}, {"decisions": b})["levels"]["round1"]["class"] == "explained"
+    # a slow-loop (Reflector) reply that differs after an identical history is identical-history: its input
+    # memory is the previous month's, already compared equal
+    a = [_rec("2024-02-01", [(p1, True), (p2, True)], by_role=mem_roles, memory_size=2, governance={"mode": "open"}),
+         _rec("2024-03-01", [(p1, True), (p2, True)], by_role=mem_roles, memory_size=3, governance={"mode": "open"})]
+    b = json.loads(json.dumps(a))
+    b[1]["tokens"]["by_role"]["reflector"]["completion"] = 11
+    lv = D.compare_pair(spec_m, {"decisions": a}, {"decisions": b})["levels"]["any"]
+    assert lv["element"] == "slow_loop_calls" and lv["class"] == "identical_history", lv
+    assert lv["inputs"]["memory_shown"] is True and lv["history_same"]
+    # ... and undetermined once the histories differ (the memory going in is then unknown)
+    b[0]["rounds"] = b[0]["rounds"][:1]
+    b[0]["executed"] = a[0]["executed"]
+    lv = D.compare_pair(spec_m, {"decisions": a}, {"decisions": b})["levels"]["any"]
+    assert lv["element"] == "slow_loop_calls" and lv["class"] == "undetermined", lv
 
     # adap vs debater_stop: only months before the first n_visible > 0; adap's Reflector calls are history
     spec_a = D.PAIR_SPECS[2]
@@ -352,8 +441,21 @@ def test_divergence_units():
          _rec("2024-04-01", [(p2, True)], by_role=mem_roles, governance={"n_visible": 2}, playbook_snapshot="x")]
     b = [_rec("2024-02-01", [(p1, True)]), _rec("2024-03-01", [(p3, True)]), _rec("2024-04-01", [(p3, True)])]
     res = D.compare_pair(spec_a, {"decisions": a}, {"decisions": b})
-    assert res["n_months"] == 2 and res["first_visible"] == "2024-04-01"
+    assert res["n_months"] == 2 and res["first_visible"] == "2024-04-01" and res["window_problem"] is None
     assert res["levels"]["round1"]["class"] == "history_dependent" and res["levels"]["round1"]["date"] == "2024-03-01"
+    # older ADAP logs without governance.n_visible: the window is unknown, the pair is undetermined
+    for r in a:
+        r["governance"] = {}
+    res = D.compare_pair(spec_a, {"decisions": a}, {"decisions": b})
+    assert "governance.n_visible" in res["window_problem"] and res["n_months"] == 3
+    assert all(v is None for v in res["levels"].values())
+    # the gate needs some determinable comparison: all undetermined -> not applicable, never the caching branch
+    und = {"n_months": 3, "kind": "pair", "gate_class": "undetermined", "pair": "adap-debater_stop", "run": "run1",
+           "universe": "mag7", "window_problem": "no governance.n_visible"}
+    out, dec = D.decide({"comparisons": [und, dict(und, universe="balanced15")]})
+    assert dec.startswith("not applicable: all 2 comparisons are undetermined") and out["determinable"] == 0, dec
+    out, dec = D.decide({"comparisons": [und, dict(und, universe="balanced15", gate_class="explained")]})
+    assert dec.startswith("No pair shows an identical-history divergence") and "1 comparison(s) are undetermined" in dec
 
     # request logs
     def reqs(pairs):
@@ -367,8 +469,24 @@ def test_divergence_units():
     r = D.compare_requests(reqs(base), reqs([("q1", "s1"), ("qZ", "s2"), ("q3", "sY")]))
     assert r["class"] == "history_dependent" and r["mismatched_after"] == 1
     assert D.compare_requests(reqs(base), reqs(base[:2]))["class"] == "explained"
-    print("[0.3] classification units: identical history, history-dependent, explained, by design, undetermined, "
-          "the ADAP window, request logs")
+    # vLLM log flags: the setting deep inside a long config line is kept; reading stops at the first request
+    logs = tempfile.mkdtemp()
+    try:
+        with open(os.path.join(logs, "run1_refresh_1700001.out"), "w") as f:
+            f.write("vllm serve Qwen --port 8000 --no-enable-prefix-caching\n"
+                    "INFO vLLM API server version 0.6.6\n"
+                    "INFO Initializing an LLM engine (v0.6.6) with config: " + "x=1, " * 300
+                    + "enable_prefix_caching=False, use_async_output_proc=True\n"
+                    "INFO Application startup complete.\n"
+                    "INFO non-default args: {'enable_prefix_caching': True}\n")
+        v = D.vllm_flags(logs, ["1700001", None])["1700001"]
+        assert v["enable_prefix_caching"] == "False" and v["version"] == "0.6.6", v
+        assert v["prefix_caching_flag"] == "--no-enable-prefix-caching" and v["files"] == ["run1_refresh_1700001.out"]
+        assert any("enable_prefix_caching=False" in ln for ln in v["lines"]) and all(len(ln) < 300 for ln in v["lines"])
+    finally:
+        shutil.rmtree(logs)
+    print("[0.3] classification units: identical history, history-dependent, explained, by design (and not when "
+          "the same round was submitted), slow-loop replies, undetermined, the ADAP window, request logs, vLLM flags")
 
 
 def test_divergence(fx, tmp, planted, s1_campaign, s1_dir):
@@ -398,20 +516,33 @@ def test_divergence(fx, tmp, planted, s1_campaign, s1_dir):
     assert "run2/mag7/debater-debater_stop" in data["gate"]["outcome"]["identical_history"]
     assert "duplicate BASE cell" in data["gate"]["decision"], data["gate"]["decision"]
 
-    # Stage 1: request-log pair (memlog vs memory) and pilots
+    # Stage 1: request-log pair (memlog vs memory) and the run_stage1.sh pilot layout
+    s1_on_fails, s1_off_fails, s1_legacy = s1_dir
     out3 = os.path.join(tmp, "out_divergence_s1")
-    data = run_mod("divergence", s1_campaign, out3, "--stage1", s1_dir)
+    data = run_mod("divergence", s1_campaign, out3, "--stage1", s1_on_fails)
     rr = [c for c in data["results"]["comparisons"] if c["pair"] == "memlog-memory"]
     assert len(rr) == 2 and all(c["gate_class"] == "none" for c in rr), [c["gate_class"] for c in rr]
     assert all(c["cells"]["a"]["request_log"] and not c["cells"]["b"]["request_log"] for c in rr)
-    pil = {p["pilot"]: p for p in data["results"]["stage1"]["pilots"]}
-    assert pil["pilot_ok"]["bit_identical"] is True and pil["pilot_bad"]["bit_identical"] is False
-    bad = pil["pilot_bad"]["comparisons"][0]
-    assert bad["requests"]["class"] == "identical_history" and bad["requests"]["first_reply_diff_same_history"] == 2
-    assert bad["executed_identical"] and bad["nav_identical"]
-    assert "not bit-identical" in data["gate"]["outcome"]["stage1_pilot"]
+    st = data["results"]["stage1"]
+    assert st["code"] == "off_only" and st["decision"] == D.PILOT_DECISIONS["off_only"], st
+    assert data["gate"]["outcome"]["stage1_pilot"] == D.PILOT_DECISIONS["off_only"]
+    assert st["method"].startswith("research.stage1.determinism_compare.pilot_summary on research.stage1."
+                                   "determinism_compare.compare_files"), st["method"]
+    pil = {p["pilot"].split(" (")[0]: p for p in st["pilots"]}
+    assert set(pil) == {"A1 vs A2", "A3 vs A4", "A1 vs A3", "B1 vs B3"}, sorted(pil)
+    assert pil["A1 vs A2"]["bit_identical"] is False and pil["A3 vs A4"]["bit_identical"] is True
+    assert not any(".stale." in str(p.get("a")) + str(p.get("b")) for p in st["pilots"])
+    # run_stage1.sh wrote report.json and report_summary.json: pilot_summary is applied to report.json
+    st = D.summarise_stage1(s1_off_fails)
+    assert st["code"] == "fails" and "do not start the campaign" in st["decision"], st
+    assert "determinism/report.json" in st["method"] and not st["problems"], st
+    # older layout: one directory holding two cells
+    st = D.summarise_stage1(s1_legacy)
+    assert st["pilots"][0]["bit_identical"] is True and "a campaign may start" in st["decision"], st
+    assert D.summarise_stage1(os.path.join(tmp, "no_such_stage1"))["decision"].startswith("not applicable")
     print("[0.3] fixture pairs explained or identical; planted round-1 change detected as identical-history "
-          "(duplicate BASE branch); Stage 1 pilots pass and fail as planted")
+          "(duplicate BASE branch); Stage 1 pilot read through determinism_compare.pilot_summary on the "
+          "run_stage1.sh layout (caching off passes, off fails, older layout)")
 
 
 # ---------------------------------------------------------------------------
@@ -432,6 +563,26 @@ def test_same_state(fx, tmp, planted):
     assert math.isclose(res["sigma_shadow"], float(np.std(d12, ddof=1)), rel_tol=1e-12)
     assert data["gate"]["outcome"]["sigma_shadow_pp"] == res["sigma_shadow"]
     assert res["harness_replay_max_l1_pp"] < 1e-6 and res["harnessed_logged_share"] == 1.0
+    # gates.md 0.1 run selection: without a 0.1 output, run1 (it saved a git_diff patch) is flagged: it stays in
+    # the pooled numbers and sigma_shadow without it is shown alongside
+    alt = data["gate"]["outcome"]["alongside"]
+    assert data["gate"]["outcome"]["runs"] == ["run1", "run2", "run3"]
+    assert alt["without"] == ["run1"] and alt["runs"] == ["run2", "run3"], alt
+    d12_23 = [s["r"]["1"] - s["r"]["2"] for s in res["states"] if s["run"] != "run1"]
+    assert math.isclose(alt["sigma_shadow_pp"], float(np.std(d12_23, ddof=1)), rel_tol=1e-12)
+    assert "Alongside, without run1" in data["gate"]["decision"]
+    # a 0.1 'exclude' verdict on run1 leaves its states out of the pooled numbers
+    out_x = os.path.join(tmp, "out_same_state_excl")
+    os.makedirs(out_x)
+    with open(os.path.join(out_x, "0.1_integrity.json"), "w") as f:
+        json.dump({"check": "0.1_integrity", "gate": {"outcome": {"run1": {"verdict": "exclude"},
+                                                                  "run2": {"verdict": "keep"},
+                                                                  "run3": {"verdict": "keep"}}}}, f)
+    data_x = run_mod("same_state_noise", fx, out_x)
+    assert data_x["gate"]["outcome"]["runs"] == ["run2", "run3"] and "alongside" not in data_x["gate"]["outcome"]
+    assert math.isclose(data_x["gate"]["outcome"]["sigma_shadow_pp"], alt["sigma_shadow_pp"], rel_tol=1e-12)
+    assert data_x["gate"]["decision"].startswith("0.1 excludes run1")
+    assert all(s["run"] != "run1" for s in data_x["results"]["states"])
     # HARNESS+DEBATER executes its last round: that round's return must equal the cell's realised NAV change
     checked = 0
     for cell in C.list_cells(fx, sysdirs=("debater",)):
@@ -457,11 +608,72 @@ def test_same_state(fx, tmp, planted):
     assert err == 0.0 and rows_a and all(not r["harnessed_logged"] for r in rows_b)
     for x, y in zip(rows_a, rows_b):
         assert x["date"] == y["date"] and all(abs(x["r"][k] - y["r"][k]) < 1e-9 for k in x["r"])
+    # a cell that stopped early (status 'running', 6 of 11 decisions): each state is still held one month
+    part = os.path.join(tmp, "partial_campaign")
+    os.makedirs(part)
+    os.symlink(os.path.join(fx, "price_cache"), os.path.join(part, "price_cache"))
+    shutil.copytree(os.path.join(fx, "run3"), os.path.join(part, "run3"),
+                    ignore=lambda d, names: {"mag7"} & set(names))
+    cell = C.Cell(part, "run3", "balanced15", "dual")
+    recs = C.read_jsonl(cell.files["decisions"])
+    _write_jsonl(cell.files["decisions"], recs[:6])
+    with open(cell.files["manifest"]) as f:
+        m = json.load(f)
+    m["status"] = "running"
+    with open(cell.files["manifest"], "w") as f:
+        json.dump(m, f)
+    out_p = os.path.join(tmp, "out_same_state_partial")
+    data_p = run_mod("same_state_noise", part, out_p)
+    rows = [r for r in data_p["results"]["states"] if r["sysdir"] == "dual"]
+    full = {r["date"]: r for r in res["states"] if (r["run"], r["universe"], r["sysdir"]) == ("run3", "balanced15",
+                                                                                              "dual")}
+    assert rows and all(r["next"] == full[r["date"]]["next"] and r["r"] == full[r["date"]]["r"] for r in rows), rows
+    assert rows[-1]["next"] == recs[6]["date"] and not rows[-1]["cell_complete"]
+    assert data_p["gate"]["outcome"]["incomplete_cells"] == ["run3/balanced15/dual"]
+    assert "whose manifest is not 'complete'" in data_p["gate"]["decision"]
+    assert any("status 'running'" in n for n in data_p["results"]["notes"])
     assert "keep the 3 planned" in SS.decide({"sigma_shadow": 1.4, "n_d12": 10})[1]
     assert "add 2 staggered streams" in SS.decide({"sigma_shadow": 1.4001, "n_d12": 10})[1]
     assert SS.decide({"sigma_shadow": None, "n_d12": 1})[1].startswith("not applicable")
     print(f"[0.7] {res['n_states']} states, sigma_shadow {res['sigma_shadow']:.3f} pp/month; last-round returns "
           f"equal the realised NAV change in {checked} states; replay without logged harnessed is identical")
+
+
+def test_legacy_schema(fx, tmp):
+    """campaign_2024's logs have the 2024 schema (research.common.fixture.to_legacy_schema): no
+    playbook_snapshot, reflection, curator, rounds[].lessons or feedback_full, feedback cut to 300 characters.
+    Every step0-a module runs on such a copy of the fixture; 0.2 and 0.7, which read only rounds, weights and
+    prices, give the same numbers as on the full schema, and 0.3 classifies the memoryless pair the same way."""
+    legacy = os.path.join(tmp, "legacy_campaign")
+    shutil.copytree(fx, legacy, ignore=shutil.ignore_patterns("price_cache"))
+    os.symlink(os.path.join(fx, "price_cache"), os.path.join(legacy, "price_cache"))
+    n = 0
+    for cell in C.list_cells(legacy):
+        if cell.kind == "ace" and cell.sysdir in C.CAMPAIGN_SYSDIRS:
+            F.to_legacy_schema(cell.path)
+            n += 1
+    assert n >= 40, n
+    for cell in C.list_cells(legacy, sysdirs=("memory", "adap")):
+        recs = C.read_jsonl(cell.files["decisions"])
+        assert recs and all("playbook_snapshot" not in r and "reflection" not in r and "curator" not in r
+                            for r in recs), cell.key
+        assert all("feedback_full" not in rd and "lessons" not in rd for r in recs for rd in r["rounds"])
+    out_l, out_f = os.path.join(tmp, "out_legacy"), os.path.join(tmp, "out_legacy_full")
+    got = {}
+    for module, cid in MY_MODULES.items():
+        got[module] = run_mod(module, legacy, out_l)
+        check_schema(out_l, cid, legacy)
+    full = {m: run_mod(m, fx, out_f) for m in ("integrity", "fallback_audit", "divergence", "same_state_noise")}
+    assert got["same_state_noise"]["results"]["sigma_shadow"] == full["same_state_noise"]["results"]["sigma_shadow"]
+    assert got["same_state_noise"]["gate"]["decision"] == full["same_state_noise"]["gate"]["decision"]
+    assert got["fallback_audit"]["gate"]["outcome"] == full["fallback_audit"]["gate"]["outcome"]
+    by_l = got["divergence"]["gate"]["outcome"]["by_pair"]
+    by_f = full["divergence"]["gate"]["outcome"]["by_pair"]
+    assert by_l["debater-debater_stop"] == by_f["debater-debater_stop"], (by_l, by_f)
+    allowed = {"explained", "none", "history_dependent", "identical_history", "undetermined"}
+    assert all(set(v) <= allowed for v in by_l.values()), by_l
+    print(f"[legacy schema] all five step0-a modules run on 2024-schema cells ({n} rewritten); 0.2 and 0.7 "
+          f"identical to the full schema; 0.3 by pair {by_l}")
 
 
 def meta_order(campaign, run, uni):
@@ -529,13 +741,20 @@ def test_protocol_cost(fx, meta, tmp, planted):
     assert job["gpus"] == 1 and math.isclose(job["tokens_per_gpu_hour"], job["total"] / 10.0)
     j2 = thr["by_job"]["1700002"]
     assert math.isclose(j2["gpu_hours"], 26.5) and not j2["cell_hours"]
-    # sacct GPU-hours take precedence over manifest times
-    assert math.isclose(thr["plan_rate"], (job["total"] + j2["total"]) / (10.0 + 26.5))
+    # the plan uses the rule's rate (tokens per hour of LLM time); sacct gives a conservative bound alongside
+    assert math.isclose(thr["plan_rate"], thr["tokens_per_hour"])
+    assert math.isclose(thr["plan_rate"], sum(r["total"] for r in rows) / sum(r["hours"] for r in rows))
+    rate_gpu = (job["total"] + j2["total"]) / (10.0 + 26.5)
+    assert math.isclose(thr["tokens_per_gpu_hour"], rate_gpu) and thr["gpus_per_job"] == 1
     for block, tokens in PC.BUDGET_TOKENS.items():
         assert thr["plan"][block]["jobs_24h"] == math.ceil(tokens / thr["plan_rate"] / 24.0)
+        assert thr["plan_sacct"][block]["jobs_24h"] == math.ceil(tokens / rate_gpu / (1 * 24.0))
     out2 = os.path.join(tmp, "out_protocol_planted")
     data = run_mod("protocol_cost", planted, out2, "--sacct", sacct)
-    assert "job plan at" in data["gate"]["decision"] and data["gate"]["outcome"]["jobs_24h"]
+    dec = data["gate"]["decision"]
+    assert "tokens per hour of LLM time" in dec and "conservative bound at the sacct rate" in dec, dec
+    assert data["gate"]["outcome"]["jobs_24h"] and data["gate"]["outcome"]["jobs_24h_sacct_bound"]
+    assert "prefix-caching setting" in dec
     print("[0.8] EW and H(EW) equal engine_monthly at lag 0 and 1; EW lag effect 0; throughput, sacct (plain and "
           "parsable2) and job plan arithmetic")
 
@@ -544,13 +763,36 @@ def test_protocol_cost(fx, meta, tmp, planted):
 # Driver
 # ---------------------------------------------------------------------------
 
+def _wrapper(path, mode):
+    """A PYTHON stand-in for the driver: same_state_noise fails ('fail': without
+    output; 'partial': after writing its outputs); the other engineer's modules
+    are skipped to keep the test short."""
+    fail = ('echo "planted failure" >&2; exit 3' if mode == "fail"
+            else f'"{sys.executable}" "$@"; echo "planted failure after output" >&2; exit 3')
+    with open(path, "w") as f:
+        f.write(f"""#!/usr/bin/env bash
+for a in "$@"; do [[ "$a" == --help ]] && exec "{sys.executable}" "$@"; done
+for a in "$@"; do
+  case "$a" in
+    research.step0.same_state_noise) {fail} ;;
+    research.step0.ladder|research.step0.memory_mechanism|research.step0.lesson_backtest|\\
+research.step0.regime_evidence|research.step0.power) exit 0 ;;
+  esac
+done
+exec "{sys.executable}" "$@"
+""")
+    os.chmod(path, 0o755)
+    return path
+
+
 def test_driver(fx, tmp, s1_dir):
     assert subprocess.run(["bash", "-n", DRIVER]).returncode == 0
     out = os.path.join(tmp, "step0_out")
     cwd = os.path.join(tmp, "elsewhere")
     os.makedirs(cwd)
     env = dict(os.environ, PYTHON=sys.executable)
-    env.pop("SACCT", None)
+    for k in ("SACCT", "LOG_DIR", "REPO_DIR", "SLURM_SUBMIT_DIR"):
+        env.pop(k, None)
     t0 = time.time()
     proc = subprocess.run(["bash", DRIVER, fx, out, s1_dir], cwd=cwd, env=env, capture_output=True, text=True)
     assert proc.returncode == 0, proc.stdout + proc.stderr
@@ -567,44 +809,79 @@ def test_driver(fx, tmp, s1_dir):
         assert f"| {cid} |" in rep and f"## {cid}" in rep, cid
     for log in os.listdir(os.path.join(out, "errors")):
         assert f"`{log[:-4]}`" in rep, log  # another engineer's failing module is listed, not hidden
-    assert "Stage 1 pilots" in rep and "## Checks that failed to run" in rep
+    assert "Stage 1 pilot (" in rep and "## Checks that failed to run" in rep
     order = [rep.index(f"| {cid} |") for cid in sorted(produced, key=R._order_key)]
     assert order == sorted(order)
     print(f"[driver] run_step0.sh from another directory: {len(produced)} checks in REPORT.md "
           f"({time.time() - t0:.0f}s)")
 
-    # a failing module does not stop the others and is listed in the report
-    wrap = os.path.join(tmp, "pywrap.sh")
-    with open(wrap, "w") as f:
-        f.write(f"""#!/usr/bin/env bash
-for a in "$@"; do [[ "$a" == --help ]] && exec "{sys.executable}" "$@"; done
-for a in "$@"; do
-  case "$a" in
-    research.step0.same_state_noise) echo "planted failure" >&2; exit 3 ;;
-    research.step0.ladder|research.step0.memory_mechanism|research.step0.lesson_backtest|\\
-research.step0.regime_evidence|research.step0.power) exit 0 ;;
-  esac
-done
-exec "{sys.executable}" "$@"
-""")
-    os.chmod(wrap, 0o755)
-    out2 = os.path.join(tmp, "step0_fail")
-    proc = subprocess.run(["bash", DRIVER, fx, out2], cwd=cwd, env=dict(env, PYTHON=wrap), capture_output=True,
+    # a rerun into the same OUT where a module now fails: the earlier outputs are moved aside, so neither the
+    # report nor power.py can read a stale decision
+    with open(os.path.join(out, "0.7_same_state_noise.json")) as f:
+        stale = json.load(f)
+    stale["gate"]["decision"] = "STALE DECISION FROM AN EARLIER RUN"
+    with open(os.path.join(out, "0.7_same_state_noise.json"), "w") as f:
+        json.dump(stale, f)
+    wrap = _wrapper(os.path.join(tmp, "pywrap.sh"), "fail")
+    proc = subprocess.run(["bash", DRIVER, fx, out], cwd=cwd, env=dict(env, PYTHON=wrap), capture_output=True,
                           text=True)
     assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert "[FAIL] same_state_noise" in proc.stdout
-    with open(os.path.join(out2, "errors", "same_state_noise.log")) as f:
+    assert "[FAIL] same_state_noise" in proc.stdout and "earlier outputs in OUT_DIR moved to" in proc.stdout
+    with open(os.path.join(out, "errors", "same_state_noise.log")) as f:
         assert "planted failure" in f.read()
-    assert os.path.exists(os.path.join(out2, "0.8_protocol_cost.json"))  # ran after the failure
+    assert os.path.exists(os.path.join(out, "0.8_protocol_cost.json"))  # ran after the failure
+    assert not os.path.exists(os.path.join(out, "0.7_same_state_noise.json"))
+    prev = [d for d in os.listdir(out) if d.startswith("previous_")]
+    assert len(prev) == 1 and os.path.exists(os.path.join(out, prev[0], "0.7_same_state_noise.json")), prev
+    assert os.path.exists(os.path.join(out, prev[0], "REPORT.md"))
+    with open(os.path.join(out, "REPORT.md")) as f:
+        rep = f.read()
+    assert "STALE DECISION" not in rep and "| 0.7_same_state_noise |" not in rep
+    assert "`same_state_noise` (0.7_same_state_noise)" in rep and "planted failure" in rep
+
+    # a module that wrote its outputs and then failed is marked FAILED in the gate table
+    out2 = os.path.join(tmp, "step0_partial")
+    proc = subprocess.run(["bash", DRIVER, fx, out2], cwd=cwd,
+                          env=dict(env, PYTHON=_wrapper(os.path.join(tmp, "pywrap2.sh"), "partial")),
+                          capture_output=True, text=True)
+    assert proc.returncode == 0 and "[FAIL] same_state_noise" in proc.stdout, proc.stdout + proc.stderr
     with open(os.path.join(out2, "REPORT.md")) as f:
         rep = f.read()
-    assert "`same_state_noise` (0.7_same_state_noise)" in rep and "planted failure" in rep
+    row = [ln for ln in rep.splitlines() if ln.startswith("| 0.7_same_state_noise |")]
+    assert row and "FAILED in this run (see errors/same_state_noise.log)" in row[0], row
+
+    # run as sbatch runs it: a copy of the script outside the repo, started from the submit directory, with
+    # relative PYTHON, SACCT and LOG_DIR
+    spool = os.path.join(tmp, "spool", "job1")
+    os.makedirs(spool)
+    shutil.copy(DRIVER, os.path.join(spool, "slurm_script"))
+    sub = os.path.join(tmp, "submit")
+    os.makedirs(os.path.join(sub, "logs_rel"))
+    shutil.copy(wrap, os.path.join(sub, "py.sh"))
+    with open(os.path.join(sub, "sacct_rel.txt"), "w") as f:
+        f.write("JobID|Elapsed|Start|End\n1700001|10:00:00|a|b\n")
+    out3 = os.path.join(tmp, "step0_sbatch")
+    proc = subprocess.run(["bash", os.path.join(spool, "slurm_script"), fx, out3], cwd=sub,
+                          env=dict(env, PYTHON="./py.sh", SACCT="sacct_rel.txt", LOG_DIR="logs_rel",
+                                   SLURM_SUBMIT_DIR=REPO), capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert f"repo:     {REPO}" in proc.stdout and "[skip]" not in proc.stdout, proc.stdout
+    with open(os.path.join(out3, "0.8_protocol_cost.json")) as f:
+        assert json.load(f)["results"]["throughput"]["sacct"] == os.path.join(sub, "sacct_rel.txt")
+    with open(os.path.join(out3, "0.3_determinism.json")) as f:
+        assert json.load(f)["results"]["log_dir"] == os.path.join(sub, "logs_rel")
+    # ... and from inside the repo without SLURM_SUBMIT_DIR (found through git)
+    proc = subprocess.run(["bash", os.path.join(spool, "slurm_script"), fx, os.path.join(tmp, "step0_sbatch2")],
+                          cwd=os.path.join(REPO, "research"), env=dict(env, PYTHON=wrap), capture_output=True,
+                          text=True)
+    assert proc.returncode == 0 and f"repo:     {REPO}" in proc.stdout, proc.stdout + proc.stderr
+    assert subprocess.run(["bash", DRIVER, fx, fx], cwd=cwd, env=env, capture_output=True).returncode != 0
     if not R.gates_info()["matches_commit"]:
         proc = subprocess.run(["bash", DRIVER, fx, os.path.join(tmp, "strict")], cwd=cwd,
                               env=dict(env, STRICT_GATES="1"), capture_output=True, text=True)
         assert proc.returncode != 0 and "STRICT_GATES=1: stopping" in proc.stderr
-    print("[driver] a failing module is logged and listed while the others run; STRICT_GATES refuses an "
-          "uncommitted gates.md")
+    print("[driver] a failing module is logged and listed while the others run; earlier outputs are moved "
+          "aside; a partial output is marked FAILED; sbatch-style copy and relative paths work")
 
 
 # ---------------------------------------------------------------------------
@@ -648,23 +925,44 @@ def make_planted(fx, tmp):
 
 def make_stage1(tmp):
     """A one-run campaign with memory and memlog cells (memlog has a request
-    log), and Stage 1 pilot dirs: pilot_ok (two identical copies of a memlog
-    cell) and pilot_bad (one reply hash changed)."""
+    log), and three Stage 1 output dirs in the layout run_stage1.sh
+    JOB=determinism writes (determinism/{A1,B1,A2,A3,B3,A4}/, copies of a
+    memlog cell, plus an A1.stale.* directory that must be ignored):
+    on_fails (A2's reply hash changed: caching on fails, off passes),
+    off_fails (A4 changed too, and report.json / report_summary.json written
+    the way run_stage1.sh writes them), and legacy (one directory with two
+    identical cells)."""
+    from research.stage1 import determinism_compare as DC
     camp = os.path.join(tmp, "s1_campaign")
     with contextlib.redirect_stdout(io.StringIO()):
         F.build_fixture(camp, runs=("run1",), systems=("memory", "memlog"))
     cell = os.path.join(camp, "run1", "mag7", "memlog")
-    s1 = os.path.join(tmp, "stage1")
-    for pilot in ("pilot_ok", "pilot_bad"):
-        for side in ("a", "b"):
-            shutil.copytree(cell, os.path.join(s1, "determinism", pilot, side))
-    req = [p for p in os.listdir(os.path.join(s1, "determinism", "pilot_bad", "b")) if p.endswith("_requests.jsonl")]
-    assert req, "memlog cell has no request log"
-    path = os.path.join(s1, "determinism", "pilot_bad", "b", req[0])
-    recs = C.read_jsonl(path)
-    recs[2]["resp_sha"] = "0" * 64
-    _write_jsonl(path, recs)
-    return camp, s1
+    assert [p for p in os.listdir(cell) if p.endswith("_requests.jsonl")], "memlog cell has no request log"
+
+    def spoil(cell_dir):
+        req = [p for p in os.listdir(cell_dir) if p.endswith("_requests.jsonl")][0]
+        recs = C.read_jsonl(os.path.join(cell_dir, req))
+        recs[2]["resp_sha"] = "0" * 64
+        _write_jsonl(os.path.join(cell_dir, req), recs)
+
+    dirs = {}
+    for name in ("on_fails", "off_fails"):
+        det = os.path.join(tmp, "stage1_" + name, "determinism")
+        for c in ("A1", "B1", "A2", "A3", "B3", "A4", "A1.stale.20261201T000000Z"):
+            shutil.copytree(cell, os.path.join(det, c))
+        spoil(os.path.join(det, "A2"))
+        spoil(os.path.join(det, "A1.stale.20261201T000000Z"))
+        if name == "off_fails":
+            spoil(os.path.join(det, "A4"))
+            results = [DC.compare_files(os.path.join(det, a), os.path.join(det, b), label=label)
+                       for a, b, label in D.STAGE1_PAIRS]
+            DC.write_report(results, os.path.join(det, "report.md"))
+            DC.write_pilot_summary(os.path.join(det, "report.md"))
+        dirs[name] = os.path.dirname(det)
+    legacy = os.path.join(tmp, "stage1_legacy")
+    for side in ("a", "b"):
+        shutil.copytree(cell, os.path.join(legacy, "determinism", "pilot_ok", side))
+    return camp, (dirs["on_fails"], dirs["off_fails"], legacy)
 
 
 def main():
@@ -688,8 +986,9 @@ def main():
         test_fallbacks(fx, meta, tmp, planted)
         test_divergence(fx, tmp, planted, s1_campaign, s1_dir)
         test_same_state(fx, tmp, planted)
+        test_legacy_schema(fx, tmp)
         test_protocol_cost(fx, meta, tmp, planted)
-        test_driver(fx, tmp, s1_dir)
+        test_driver(fx, tmp, s1_dir[0])
     print(f"ALL research.step0 (step0-a) TESTS PASSED ({time.time() - t0:.0f}s)")
 
 

@@ -7,12 +7,20 @@ fixture campaign for testing without the cluster.
 Run everything from the repository root:
 
 ```
-python3 -m research.common.fixture OUT_DIR      # build a fixture campaign (about 30 s)
-python3 -m research.tests.test_common           # tests (about 75 s; --fixture DIR reuses one)
+python3 -m research.common.fixture OUT_DIR [--legacy_schema]   # build a fixture campaign (about 30 s)
+python3 -m research.tests.test_common   # tests (about 2 min; --fixture DIR reuses one built with --legacy_schema)
 ```
 
-Dependencies: numpy and pandas only. scipy is never imported by this
-package; the tests use it, when installed, to cross-check stats. Python 3.10+.
+Dependencies: numpy and pandas, plus what ace_harness imports:
+`campaign.py` and `harness_replay.py` import `ace_harness.market`, which
+imports yfinance (and sets its cache paths, nothing is downloaded);
+`fixture.py` also needs openai, through `ace_harness.llm_client` and the
+ReAct scripts. All of these are in the cluster venv. No scipy and no
+statsmodels: `stats.py` alone needs only numpy and pandas, and the tests use
+scipy, when installed, only to cross-check it. Python 3.10+. The tests pass
+on Python 3.11 with numpy 2.4 / pandas 3.1 (with scipy), on Python 3.10
+with numpy 2.2 / pandas 2.3 and on Python 3.11 with numpy 1.26 / pandas 2.0
+(both without scipy); not yet in the cluster venv itself.
 
 ## Units
 
@@ -79,14 +87,32 @@ Runs
 
 Cells
 
-- `Cell`: campaign_dir, run, universe, sysdir, path, kind, label, system,
+- `Cell(campaign_dir, run, universe, sysdir, tickers=None, tag=None, tag_suffix=None)`:
+  campaign_dir, run, universe, sysdir, path, kind, label, system,
   price_source, tickers (from ASSET_ORDER), stem, files. ace `files` keys:
   results, decisions, manifest, tokens, playbook, evidence, requests,
   riskparams; react: results_raw, provenance (missing ones are None).
-  `cell.key`, `cell.complete`, `cell.anon_map()`, `cell.load()`. If an ace
-  cell holds several results files (e.g. a `_lag1` rerun next to the
-  original), pass `tag=` (the output stem without `_results.json`).
-- `list_cells(campaign_dir, runs=None, universes=None, sysdirs=None, tag=None) -> [Cell]`:
+  - Choosing the ace stem: `tag=` is one full output stem (without
+    `_results.json`), for a single sysdir; it raises FileNotFoundError when
+    absent. `tag_suffix=` (e.g. `"_lag1"`) appends to each cell's own default
+    stem `monthly_<system>_convictionriskharness`, so a tagged variant of
+    every ace sysdir can be listed at once; an absent file leaves that cell
+    incomplete. With neither: the single results file, else the default
+    stem (so a `_lag1` file next to the original never wins silently).
+    A cell with no results file yet (running or crashed) takes its stem from
+    its `*_manifest.json`, so the manifest and the partial decisions.jsonl
+    stay readable; it is not complete.
+  - `cell.missing()` lists why a cell is not complete; `cell.complete` is
+    `not missing()`, the campaign driver's `cell_done` rule: ReAct cells need
+    `results_raw.json` AND `PROVENANCE`; ace cells need results.json and a
+    manifest with status `complete`. `cell.require_complete()` raises
+    ValueError naming the cell and what is missing.
+  - `cell.anon_map(loaded=None)`: labels by position in the ASSET_ORDER
+    tickers; without ASSET_ORDER it falls back to the cell's own record (ace
+    manifest `anon_map`, ReAct summary `universe`). It never reconciles the
+    two (see check_anon_map / check_react_universe).
+  - `cell.key`, `cell.load()`, `cell.default_stem(tag_suffix="")`.
+- `list_cells(campaign_dir, runs=None, universes=None, sysdirs=None, tag=None, tag_suffix=None) -> [Cell]`:
   every existing run/universe/sysdir directory with a known sysdir.
 - `find_cell(cells, run, universe, sysdir)`.
 - `load_ace_cell(cell) -> {cell, results, decisions, manifest, tokens, playbook, evidence}`.
@@ -103,12 +129,20 @@ Prices and universes (never download)
   raises FileNotFoundError listing every missing file.
 - `make_universe(tickers_in_order, frames, info_lag=0) -> MarketUniverse` with
   data_cache filled. info_lag goes to the constructor when it accepts it
-  (checked with inspect), otherwise it is set as an attribute.
+  (checked with inspect), otherwise it is set as an attribute. A tz-aware
+  index (the qwen_port and noharness cleaners keep the one yfinance's
+  Ticker.history fallback returns) is made tz-naive on a copy, keeping local
+  wall times as `ace_harness.market._clean_download` does (`tz_naive(frame)`).
 - `check_anon_map(universe, manifest)`: raises ValueError unless tickers,
   order and labels equal the manifest's.
+- `check_react_universe(cell, summary)`: the ReAct counterpart; raises
+  ValueError unless results_raw `summary["universe"]` (the order the script
+  labelled the assets in) equals the run's ASSET_ORDER line.
 - `universe_for_cell(cell, cache_dir=None, info_lag=None)`: the cell's
   universe under its own source and window; ace cells are checked against
-  their manifest and default to the manifest's info_lag.
+  their manifest and default to the manifest's info_lag (0 when the 2024
+  manifest has no info_lag key); ReAct cells are checked with
+  check_react_universe. Without ASSET_ORDER the cell's own ticker list is used.
 
 Allocation helpers
 
@@ -141,13 +175,26 @@ NAV simulation and replay
   strings, columns = labels in universe order.
 - `close_matrix_from_daily(records, anon_map)`: the same from ace
   results.json or ReAct daily_nav prices.
-- `simulate_nav(closes, targets, initial_capital=1e6, fee=FEE_RATE, normalize=None)`:
+- `simulate_nav(closes, targets, initial_capital=1e6, fee=FEE_RATE, normalize=None, universe=None)`:
   engine_monthly's accounting exactly (equal weight at the first close,
   rebalance at each decision day's close). `targets` is `{date: target}` or a
-  callable `targets(date, state)`, state as the engine passes it. Returns
+  callable `targets(date, state)`; state has cash, cash_pct, portfolio_value
+  and allocations_pct. What the state is valued at:
+  - `universe=None` or `universe.info_lag == 0`: day t's close (the engine's
+    lag-0 state);
+  - `universe.info_lag > 0`: the info date's closes, exactly
+    `engine_monthly._info_portfolio_state` (holdings x info-date close, cash
+    unchanged), so the policy never sees the close it trades at.
+  Execution, fees and NAV always use day t's close, and the returned
+  `pre_value` / `pre_weights` are at day t's close as decisions.jsonl
+  records them. For a lagged simulation with a state-reading callable you
+  MUST pass `universe`; without it the state holds day t's close
+  (look-ahead). With `universe`, closes columns must equal its labels.
+  Tested against the real `engine_monthly.run_backtest` at lag 0 and 1
+  (states and NAV). Returns
   `{dates, nav, decisions[{date, pre_value, pre_weights, target, turnover, fee, exec_value}]}`.
   Example, the H(EW) path:
-  `simulate_nav(close_matrix(u), lambda d, s: ace_apply(u, equal_weight(u.anon_universe), d))`.
+  `simulate_nav(close_matrix(u), lambda d, s: ace_apply(u, equal_weight(u.anon_universe), d), universe=u)`.
 - `ace_targets(decisions)`, `react_targets(rebalances, anon_map)`.
 - `replay_nav(cell, prices="files"|"cache", universe=None, tol=1e-6, check=False)`:
   re-runs the executed weights (ace `executed`, ReAct `target_allocations`
@@ -156,7 +203,14 @@ NAV simulation and replay
   `{cell, ok, n_days, n_decisions, dates_match, max_rel_err_decisions,
   max_rel_err_end, max_rel_err_days, sim}`. On the fixture every cell
   replays within 7e-9 (results.json stores NAV to the cent; ReAct daily_nav
-  stores prices to 6 decimals).
+  stores prices to 6 decimals). An incomplete cell raises ValueError naming
+  it (`require_complete`), and so does an ace cell without decisions or a
+  ReAct cell without rebalances / daily_nav, or whose results_raw universe
+  differs from ASSET_ORDER. ReAct labels come from ASSET_ORDER, else from
+  summary["universe"]. For `prices="cache"` the default universe is
+  `universe_for_cell`, i.e. the cell's OWN price source: a HARNESS cell
+  replayed on the ace snapshot does not match (on the cluster each script
+  downloaded its own prices; the fixture mimics that).
 
 ## harness_replay.py
 
@@ -193,12 +247,23 @@ NAV simulation and replay
   are common scalars, so they cancel), scaled so the assets sum to the
   executed equity share; CASH = 100 - that share. The proposal's own cash
   level cannot be recovered. Assets at 0 stay at 0.
-- `import_react_script(script)`, `react_apply_real(universe, alloc_pct, date)`.
+- `import_react_script(script, fresh=False)`: the ReAct script as a private
+  module, cached; `fresh=True` returns a new copy that is never cached (the
+  fixture patches such copies). `react_apply_real(universe, alloc_pct, date)`
+  calls the cached module's real functions.
 
 ## stats.py
 
 All functions take `clusters` as any hashable labels (usually the decision
 month). Formulas are in the module docstring.
+
+Missing values are refused: `wild_cluster_bootstrap_mean`,
+`wild_cluster_bootstrap_coef`, `ols_cr1`, `sign_flip_permutation`,
+`permutation_corr` and `cochran_q` raise ValueError on any NaN or infinite
+value in y, X, x, effects or ses (naming how many), and on length
+mismatches. Without this a single NaN came back as t = inf and p = 0. Drop
+or impute missing observations before calling and report how many were
+dropped. `spearman` / `pearson` return NaN for NaN input.
 
 - `wild_cluster_bootstrap_mean(y, clusters, B=9999, seed=0, weights="webb", null=0.0)`
   -> `{mean, se, t, p_two, p_greater, p_less, ci95, n, n_clusters, B, weights, null}`.
@@ -231,27 +296,59 @@ wcb_mean 0.033, wcb_coef 0.060, sign flip 0.037, permutation correlation
 ## fixture.py
 
 `build_fixture(root, runs=("run1","run2","run3"), universes=None,
-systems=DEFAULT_SYSTEMS, start="2024-01-01", end="2024-12-31", seed=0)`
-writes a campaign in the layout above and returns the metadata it saves in
-`root/FIXTURE.json`. `root` must be empty or absent.
+systems=DEFAULT_SYSTEMS, start="2024-01-01", end="2024-12-31", seed=0,
+legacy_schema=False)` writes a campaign in the layout above and returns the
+metadata it saves in `root/FIXTURE.json`. `root` must be empty or absent.
 
 - Universes: `mag7` with 5 fake tickers and `balanced15` with 7 (3 shared).
+  Any number of tickers works (40 is tested: labels ASSET_AA and beyond).
 - Prices: synthetic, 2023-01-02 to 2024-12-31 on business days without US
   holidays; ticker BRVO misses 2024-05-15, so the common-day logic is used.
-  Pickled under every source name and window.
+  Pickled under every source name and window. Source `ace` holds the
+  synthetic Open and Close; each ReAct source (`yesharnessgpt`, `noharness`,
+  `qwen_port`) holds Close only, times `1 + 2e-4 * N(0, 1)` drawn from
+  (seed, source, ticker) (`source_frame`), because on the cluster each
+  script downloaded its own prices. Code that reads a ReAct cell's prices
+  from the ace snapshot (or the reverse) therefore fails its replay.
 - Runs: run1 canonical order and a dirty tree (`git_diff_<job>.patch` changes
   only `#SBATCH --time`), runs 2 and 3 shuffled (label seeds 2 and 3); every
-  run file the driver writes.
+  run file the driver writes. The run1 features (dirty tree, all-EW REACT
+  universe) follow the run NAME, so `runs=("run2",)` has neither. Job ids
+  are 1700000 + the run number.
 - ace cells: the real `run_monthly.run_system` with the campaign flags,
   reading the snapshot through `ACE_PRICE_CACHE`, and a prompt-hash LLM
-  (`golden_util.HashChat`, critic accepting about 1 review in 9) behind the
-  real `llm_client.chat`, so token sidecars are filled.
+  (`golden_util.HashChat`, critic accepting about 1 review in 9, Solver
+  replies from `solver_weights`, identical to HashChat's up to 32 assets and
+  extended beyond) behind the real `llm_client.chat`, so token sidecars are
+  filled.
+- Decoding guard: both fake LLM clients check every request
+  (`check_decoding`): temperature 0.0, the campaign model, and the 2024
+  output budgets (`CAMPAIGN_BUDGETS`: Solver and ReAct 800, debater 600,
+  reflector 4096, curator 2048, risk tuner 200). Any other value, or an
+  extra decoding argument, fails the build.
+- Log schema: `legacy_schema=True` (CLI `--legacy_schema`) rewrites the ace
+  cells of the 10 campaign sysdirs to the 2024 schema (`to_legacy_schema`):
+  decision records keep only `LEGACY_RECORD_KEYS` (task_idx .. tokens),
+  rounds only `LEGACY_ROUND_KEYS` (feedback cut to 300 characters), and the
+  manifest loses `info_lag`, `request_log`, `request_log_full`,
+  `args.info_lag`, `args.log_requests`. So there is no playbook_snapshot,
+  critic_playbook, solver_playbook, reflection, curator, risk_tuner_deltas,
+  info_*, rounds[].lessons, rounds[].feedback_full or rounds[].playbook,
+  exactly as in the real campaign_2024 logs. The rewrite was checked byte
+  for byte against the 2024 `accounting.py` (commit 2dd5e03) on all seven
+  ace campaign systems. base and memlog are Stage 1 runs and always keep
+  the full schema. The default (False) keeps the full schema everywhere,
+  for callers that use campaign memory cells as stand-ins for logged
+  reruns; anything meant to run on the 2024 logs should be tested on a
+  `legacy_schema=True` fixture. `FIXTURE.json["legacy_schema"]` lists the
+  rewritten sysdirs.
 - ReAct cells: the real ReAct scripts' `run_backtest` with a fake OpenAI
   client. REACT is equal weight in every month of (run1, mag7) and in 9 of 11
   months elsewhere; HARNESS falls back to harness(EW) in 2 months per cell;
   QWEN in 1. `FIXTURE.json["fallback_dates"]` lists them.
 - Deterministic (rebuilds are byte-identical apart from paths in manifests);
-  about 25 s; every patched global is restored.
+  about 25 s; every patched global is restored, and the patched ReAct
+  module copies are never cached (`import_react_script(fresh=True)`).
 
 `base` and `memlog` cells can be added with `systems=`; memlog runs
 `memory_only` with `--log_requests` when run_monthly supports it.

@@ -27,6 +27,12 @@ permutation_corr
     correlation test that permutes y across month blocks (y constant within
     each cluster, e.g. a month's market return, or equal block sizes).
 cochran_q, chi2_sf, fisher_exact_2x2 (math.comb), spearman, pearson.
+
+Missing values: wild_cluster_bootstrap_mean, wild_cluster_bootstrap_coef,
+ols_cr1, sign_flip_permutation, permutation_corr and cochran_q raise
+ValueError on any NaN or infinite input (and on length mismatches). A NaN
+would otherwise turn into t = inf and p = 0. Callers drop or impute missing
+observations themselves and report how many they dropped.
 """
 import itertools
 import math
@@ -35,6 +41,21 @@ import numpy as np
 import pandas as pd
 
 _WEBB = np.array([-math.sqrt(1.5), -1.0, -math.sqrt(0.5), math.sqrt(0.5), 1.0, math.sqrt(1.5)])
+
+
+def _finite(name, values):
+    """values as a float array; ValueError naming the count of NaN / inf values."""
+    arr = np.asarray(values, dtype=float)
+    bad = int(arr.size - np.isfinite(arr).sum())
+    if bad:
+        raise ValueError(f"{name} has {bad} non-finite value(s) (NaN or inf) out of {arr.size}: drop or impute "
+                         f"missing observations explicitly and report how many were dropped")
+    return arr
+
+
+def _same_length(n, clusters, name="y"):
+    if len(clusters) != n:
+        raise ValueError(f"{name} has {n} values but clusters has {len(clusters)}")
 
 
 def cluster_codes(clusters):
@@ -78,8 +99,10 @@ def _pvals(t, tstar):
 def wild_cluster_bootstrap_mean(y, clusters, B=9999, seed=0, weights="webb", null=0.0):
     """Mean of y with CR1 se, WCR p values (null imposed) and a percentile-t
     95% CI. Returns {mean, se, t, p_two, p_greater, p_less, ci95, n,
-    n_clusters, B, weights, null}."""
-    y = np.asarray(y, dtype=float)
+    n_clusters, B, weights, null}. Raises ValueError on NaN / inf in y."""
+    y = _finite("y", y).ravel()
+    clusters = list(clusters)
+    _same_length(len(y), clusters)
     codes, G = cluster_codes(clusters)
     if G < 2:
         raise ValueError("need at least 2 clusters")
@@ -110,9 +133,16 @@ def wild_cluster_bootstrap_mean(y, clusters, B=9999, seed=0, weights="webb", nul
 
 
 def ols_cr1(y, X, clusters):
-    """(beta, se, V) with CR1 cluster-robust covariance."""
-    y = np.asarray(y, dtype=float)
-    X = np.asarray(X, dtype=float)
+    """(beta, se, V) with CR1 cluster-robust covariance. Raises ValueError on
+    NaN / inf in y or X."""
+    y = _finite("y", y).ravel()
+    X = _finite("X", X)
+    if X.ndim == 1:
+        X = X[:, None]
+    clusters = list(clusters)
+    _same_length(len(y), clusters)
+    if X.shape[0] != len(y):
+        raise ValueError(f"X has {X.shape[0]} rows but y has {len(y)} values")
     codes, G = cluster_codes(clusters)
     N, K = X.shape
     XtX_inv = np.linalg.pinv(X.T @ X)
@@ -132,13 +162,17 @@ def wild_cluster_bootstrap_coef(y, X, clusters, coef, B=9999, seed=0, weights="w
     CR1 se, WCR p values for H0: b_coef = null, and a percentile-t 95% CI.
     X must contain the intercept column if one is wanted. Returns {coef, se,
     t, p_two, p_greater, p_less, ci95, beta, names, n, n_clusters, B, weights,
-    null}."""
+    null}. Raises ValueError on NaN / inf in y or X."""
     names = list(X.columns) if isinstance(X, pd.DataFrame) else None
     j = names.index(coef) if (names is not None and not isinstance(coef, (int, np.integer))) else int(coef)
-    y = np.asarray(y, dtype=float)
-    X = np.asarray(X, dtype=float)
+    y = _finite("y", y).ravel()
+    X = _finite("X", X)
     if X.ndim == 1:
         X = X[:, None]
+    clusters = list(clusters)
+    _same_length(len(y), clusters)
+    if X.shape[0] != len(y):
+        raise ValueError(f"X has {X.shape[0]} rows but y has {len(y)} values")
     codes, G = cluster_codes(clusters)
     if G < 2:
         raise ValueError("need at least 2 clusters")
@@ -186,8 +220,10 @@ def sign_flip_permutation(y, clusters, n_perm=9999, seed=0, null=0.0, exact=None
     2^G patterns when 2^G <= n_perm (p = share of patterns at least as
     extreme, identity included); otherwise n_perm random patterns with
     p = (1 + count) / (1 + n_perm). Returns {mean, p_two, p_greater, p_less,
-    n_perm, exact, n_clusters}."""
-    y = np.asarray(y, dtype=float)
+    n_perm, exact, n_clusters}. Raises ValueError on NaN / inf in y."""
+    y = _finite("y", y).ravel()
+    clusters = list(clusters)
+    _same_length(len(y), clusters)
     codes, G = cluster_codes(clusters)
     N = len(y)
     d = np.bincount(codes, weights=y - null, minlength=G)
@@ -243,9 +279,14 @@ def permutation_corr(x, y, clusters, n_perm=9999, seed=0, method="spearman"):
     receives month pi(g)'s value, any cluster sizes), or all clusters have the
     same size (block pi(g) is moved, keeping its within-block order).
     Otherwise ValueError. Exact over all G! permutations when G! <= n_perm.
-    Returns {r, method, p_two, p_greater, p_less, n_perm, exact, mode}."""
-    x = np.asarray(x, dtype=float)
-    y = np.asarray(y, dtype=float)
+    Returns {r, method, p_two, p_greater, p_less, n_perm, exact, mode}.
+    Raises ValueError on NaN / inf in x or y."""
+    x = _finite("x", x).ravel()
+    y = _finite("y", y).ravel()
+    clusters = list(clusters)
+    if len(x) != len(y):
+        raise ValueError(f"x has {len(x)} values but y has {len(y)}")
+    _same_length(len(y), clusters)
     codes, G = cluster_codes(clusters)
     N = len(y)
     if method not in ("spearman", "pearson"):
@@ -334,9 +375,12 @@ def chi2_sf(x, df):
 def cochran_q(effects, ses):
     """Fixed-effect heterogeneity test. w = 1/se^2, pooled = sum(w e)/sum(w),
     Q = sum w (e - pooled)^2 ~ chi2(k-1) under homogeneity, I2 = max(0, (Q - df)/Q).
-    Returns {Q, df, p, pooled, pooled_se, I2, k}."""
-    e = np.asarray(effects, dtype=float)
-    s = np.asarray(ses, dtype=float)
+    Returns {Q, df, p, pooled, pooled_se, I2, k}. Raises ValueError on NaN /
+    inf effects or ses."""
+    e = _finite("effects", effects).ravel()
+    s = _finite("ses", ses).ravel()
+    if len(e) != len(s):
+        raise ValueError(f"{len(e)} effects but {len(s)} standard errors")
     if (s <= 0).any():
         raise ValueError("standard errors must be positive")
     w = 1.0 / s ** 2

@@ -279,7 +279,12 @@ def import_react_script(script, fresh=False):
     does not run). Its import-time side effects are an OpenAI client object
     (no network call), sys.path (restored here), YFINANCE_CACHE_DIR (restored
     here) and yfinance's tz cache location, which ace_harness.market already
-    sets to the same value."""
+    sets to the same value.
+
+    fresh=False returns the shared cached module (react_apply_real uses it).
+    fresh=True returns a new private copy that is NOT cached and does not
+    replace the cached one, so a caller may patch it (the fixture gives it a
+    fake client and a filled data cache) without affecting later imports."""
     import ace_harness.market  # noqa: F401  same yfinance settings first
     name = "_research_react_" + os.path.splitext(os.path.basename(script))[0]
     if not fresh and name in _SCRIPT_MODULES:
@@ -296,7 +301,8 @@ def import_react_script(script, fresh=False):
             os.environ.pop("YFINANCE_CACHE_DIR", None)
         else:
             os.environ["YFINANCE_CACHE_DIR"] = saved_env
-    _SCRIPT_MODULES[name] = mod
+    if not fresh:
+        _SCRIPT_MODULES[name] = mod
     return mod
 
 

@@ -327,25 +327,38 @@ def variant_differences(checks):
     return out
 
 
+UNDETERMINED_PRIMARY = ("undetermined: 0.1 could not apply its rule to run1 (dirty manifests without a saved "
+                        "patch); read run1 by hand before choosing between 0.6_regimes and 0.6_regimes_excl_run1")
+
+
 def primary_regime_variant(checks):
-    """'0.6_regimes' or '0.6_regimes_excl_run1' from 0.1's verdict on run1 (gates.md 0.6)."""
+    """'0.6_regimes' or '0.6_regimes_excl_run1' from 0.1's verdict on run1
+    (gates.md 0.6); UNDETERMINED_PRIMARY when 0.1 found run1 unverifiable;
+    None without a 0.1 verdict on run1."""
     for cid, data, _ in checks:
         if cid == "0.1_integrity":
             oc = (data.get("gate") or {}).get("outcome") or {}
             verdict = (oc.get("run1") or {}).get("verdict") if isinstance(oc, dict) else None
             if verdict is None:
                 return None
+            if verdict == "unverifiable":
+                return UNDETERMINED_PRIMARY
             return "0.6_regimes_excl_run1" if verdict == "exclude" else "0.6_regimes"
     return None
 
 
 def _demote(md):
     """Shift every markdown heading down one level when the summary uses '# '
-    headings, so each check nests under the report's own '##' level."""
+    headings, so each check nests under the report's own '##' level. A
+    summary that starts with its own '## <id>: title' line keeps that line,
+    and any later '##' heading in it becomes '###', so a check's sub-sections
+    never read as separate checks in REPORT.md."""
     lines = md.splitlines()
-    if not any(ln.startswith("# ") for ln in lines):
+    if any(ln.startswith("# ") for ln in lines):
+        return "\n".join("#" + ln if ln.startswith("#") else ln for ln in lines)
+    if not lines or not lines[0].startswith("## "):
         return md
-    return "\n".join("#" + ln if ln.startswith("#") else ln for ln in lines)
+    return "\n".join([lines[0]] + ["#" + ln if ln.startswith("## ") else ln for ln in lines[1:]])
 
 
 def collect(out_dir):
@@ -368,6 +381,20 @@ def collect(out_dir):
         found.append((check_id, data, md))
     found.sort(key=lambda t: _order_key(t[0]))
     return found
+
+
+def failed_modules(out_dir):
+    """{check id: module} for every module with an OUT/errors/<module>.log."""
+    out = {}
+    for path in glob.glob(os.path.join(out_dir, "errors", "*.log")):
+        module = os.path.splitext(os.path.basename(path))[0]
+        out[MODULE_CHECKS.get(module, module)] = module
+    return out
+
+
+def failed_note(module):
+    return (f"FAILED in this run (see errors/{module}.log): this output is incomplete or left over from an "
+            f"earlier run, so its decision does not count.")
 
 
 def errors(out_dir):
@@ -412,14 +439,18 @@ def build_report(out_dir, campaign=None):
                      if len(amend) < 200 else "- gates.md amendments: see the end of gates.md")
     lines += ["", "## Gate outcomes", ""]
     rows, unquoted = [], []
+    failed = failed_modules(out_dir)
     for check_id, data, _ in checks:
         gate = data.get("gate") or {}
         mark = ""
         if not rule_quoted(gate.get("rule", ""), check_id):
             mark = " (*)"
             unquoted.append(check_id)
+        decision = _short(gate.get("decision", ""), 400)
+        if check_id in failed:
+            decision = failed_note(failed[check_id]) + " " + decision
         rows.append([check_id, _short(gate.get("rule", ""), 300) + mark, _short(gate.get("outcome", ""), 300),
-                     _short(gate.get("decision", ""), 400)])
+                     decision])
     lines += md_table(["check", "rule", "outcome", "decision"], rows) if rows else ["No check outputs found."]
     if unquoted:
         lines += ["", "(*) The rule this check reports is not quoted verbatim from research/step0/gates.md "
@@ -429,7 +460,8 @@ def build_report(out_dir, campaign=None):
     if any(cid.startswith("0.6_regimes") for cid in ids):
         primary = primary_regime_variant(checks)
         lines += ["", "Primary 0.6 variant (gates.md 0.6, from 0.1's verdict on run1): "
-                  + (f"`{primary}`" if primary else "unknown (no 0.1_integrity output)") + "."]
+                  + (f"`{primary}`" if primary and primary.startswith("0.6_") else primary if primary
+                     else "unknown (no 0.1_integrity output)") + "."]
     diffs = variant_differences(checks)
     if diffs:
         lines += ["", "Decisions that differ between variants of a check (flagged as gates.md 0.6 requires):", ""]
@@ -441,6 +473,8 @@ def build_report(out_dir, campaign=None):
             lines.append(_demote(md.rstrip()))
         else:
             lines += [f"## {check_id}: {data.get('title', '')}", "", "(no .md summary was written)"]
+        if check_id in failed:
+            lines += ["", f"**{failed_note(failed[check_id])}**"]
     errs = errors(out_dir)
     lines += ["", "---", "", "## Checks that failed to run", ""]
     if errs:

@@ -1,8 +1,21 @@
 """Step 0.4: the no-LLM ladder and the harness-strength sweep.
 
     python3 -m research.step0.ladder --campaign C --out OUT [--boot 9999] [--seed 0]
+        [--exclude_runs run1 ...] [--integrity OUT/0.1_integrity.json]
 
-Writes OUT/0.4_ladder.json and OUT/0.4_ladder.md.
+Writes OUT/0.4_ladder.json and OUT/0.4_ladder.md (0.4_ladder_excl_<runs> with
+--exclude_runs).
+
+Runs (gates.md 0.1, select_runs): without --exclude_runs the module reads the
+0.1 verdicts (default OUT/0.1_integrity.json, which the Step 0 driver writes
+first). A run with verdict "exclude" leaves every number; runs kept but flagged
+("keep_flagged", "unverifiable") stay in the primary numbers and the whole
+analysis is repeated without them and shown alongside (gate.outcome.alongside,
+results.alongside), with any sub-decision that differs named in gate.decision.
+Without a 0.1 output, the runs that saved a git_diff patch are the flagged ones.
+
+Cells: only complete cells that cover their window enter (Campaign.usable);
+every skipped cell is named in results.missing.
 
 Per ace decision, at the cell's own logged state (pre_weights, portfolio value)
 and with one-month NET returns from the decision date to the next decision date
@@ -46,7 +59,9 @@ The module also holds the per-decision machinery the other Step 0 b modules
 reuse (Campaign, decision_rows, HarnessCache, ci_mean, write_check).
 """
 import argparse
+import copy
 import datetime
+import json
 import math
 import os
 import sys
@@ -73,6 +88,10 @@ INTEGRITY_TOL = 1e-9
 # ===========================================================================
 
 MEMORY_SYSDIRS = ("memory", "memlog", "dual", "remo", "autogov", "adap")
+# memlog is a logged rerun of HARNESS+MEMORY. It is reported as its own pair,
+# but in pooled statistics and gates it stands in for memory only in a
+# (run, universe) without memory data, so no system is counted twice.
+RERUN_OF = {"memlog": "memory"}
 
 
 def twins_for(sysdir):
@@ -81,6 +100,121 @@ def twins_for(sysdir):
     if sysdir == "memlog":
         return C.TWINS["memory"]
     return C.TWINS.get(sysdir, ())
+
+
+def pooled_in(sysdir, run, universe, present):
+    """Whether (sysdir, run, universe) enters a pooled memory statistic.
+    present: set of (sysdir, run, universe) that have data in that statistic."""
+    orig = RERUN_OF.get(sysdir)
+    return orig is None or (orig, run, universe) not in present
+
+
+# ---------------------------------------------------------------------------
+# Runs (gates.md 0.1)
+# ---------------------------------------------------------------------------
+
+INTEGRITY_FILE = "0.1_integrity.json"
+
+
+def variant_suffix(exclude_runs):
+    """Check-id suffix of an explicit --exclude_runs variant (as regime_evidence.check_id)."""
+    return "_excl_" + "_".join(sorted(exclude_runs)) if exclude_runs else ""
+
+
+def read_integrity_verdicts(path):
+    """{run: verdict} from a 0.1_integrity.json (gate.outcome[run].verdict),
+    or None when the file is missing or unreadable."""
+    try:
+        with open(path) as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return None
+    out = {}
+    for run, v in (((data or {}).get("gate") or {}).get("outcome") or {}).items():
+        if isinstance(v, dict) and v.get("verdict"):
+            out[run] = v["verdict"]
+    return out
+
+
+def select_runs(camp, out_dir, exclude_runs=None, integrity=None):
+    """gates.md 0.1 applied to one check. Returns {primary, alongside,
+    excluded, flagged, source, note}:
+    - explicit exclude_runs (CLI --exclude_runs): primary = the other runs,
+      nothing alongside (the caller suffixes the check id);
+    - otherwise the 0.1 verdicts (integrity path, default OUT/0.1_integrity.json):
+      runs with verdict 'exclude' leave the primary set; runs kept but flagged
+      ('keep_flagged', 'unverifiable') are removed for the variant shown
+      alongside ("show the runs-2-3 results alongside");
+    - without a 0.1 output: primary = every run, alongside = the runs that saved
+      no git_diff patch (a dirty tree), so the alongside numbers exist either way."""
+    runs = list(camp.runs)
+    if exclude_runs:
+        ex = [r for r in runs if r in set(exclude_runs)]
+        return {"primary": [r for r in runs if r not in set(exclude_runs)], "alongside": None, "excluded": ex,
+                "flagged": [], "verdicts": {}, "source": "--exclude_runs",
+                "note": f"left out: {', '.join(sorted(exclude_runs))}"}
+    path = integrity or os.path.join(out_dir, INTEGRITY_FILE)
+    verdicts = read_integrity_verdicts(path)
+    if verdicts is not None:
+        excluded = [r for r in runs if verdicts.get(r) == "exclude"]
+        flagged = [r for r in runs if verdicts.get(r) in ("keep_flagged", "unverifiable")]
+        source = f"0.1 verdicts from {os.path.basename(path)}"
+        note = ", ".join(f"{r} {verdicts[r]}" for r in runs if r in verdicts) or "no verdicts"
+    else:
+        verdicts = {}
+        excluded = []
+        flagged = [r for r in runs if (camp.run_info.get(r) or {}).get("patches")]
+        source = f"{os.path.basename(path)} not found"
+        note = (f"{', '.join(flagged)} saved a git_diff patch, so it is treated as flagged" if flagged
+                else "no run saved a git_diff patch")
+    primary = [r for r in runs if r not in excluded]
+    alongside = [r for r in primary if r not in flagged]
+    if not flagged or not alongside or alongside == primary:
+        alongside = None
+    return {"primary": primary, "alongside": alongside, "excluded": excluded, "flagged": flagged,
+            "verdicts": verdicts, "source": source, "note": note}
+
+
+def combine_variants(prim, alt, sel, drop=()):
+    """(outcome, decision, results) of a check whose primary analysis is prim
+    and whose alongside variant (gates.md 0.1) is alt (or None). prim and alt
+    are {outcome, decisions{name: text}, decision, results}."""
+    outcome = dict(prim["outcome"])
+    outcome["runs"] = sel["primary"]
+    decision = prim["decision"].rstrip()
+    if alt is not None and not decision.endswith("."):
+        decision += "."
+    results = dict(prim["results"])
+    results["run_selection"] = sel
+    if alt is not None:
+        differ = [k for k, v in prim["decisions"].items() if alt["decisions"].get(k) != v]
+        label = (f"without {', '.join(sel['flagged'])} (runs {', '.join(sel['alongside'])}, shown alongside as "
+                 "gates.md 0.1 requires)")
+        outcome["alongside"] = {"runs": sel["alongside"], "without": sel["flagged"], "outcome": alt["outcome"],
+                                "decisions": alt["decisions"], "decisions_differ": differ}
+        if differ:
+            decision += (f" Alongside, {label}, the decision differs for " + ", ".join(differ) + ": "
+                         + "; ".join(f"{k} = {alt['decisions'][k]}" for k in differ) + ".")
+        else:
+            decision += f" Alongside, {label}: the same decisions."
+        results["alongside"] = {k: v for k, v in alt["results"].items() if k not in drop}
+    unver = [r for r in sel["primary"] if (sel.get("verdicts") or {}).get(r) == "unverifiable"]
+    if unver:  # gates.md 0.1: the rule cannot be applied to such a run; it is read by hand before use
+        outcome["unverifiable_runs"] = unver
+        decision += (f" {', '.join(unver)}: 0.1 could not apply its rule (dirty tree, no patch saved); read "
+                     f"{'it' if len(unver) == 1 else 'them'} by hand before the primary numbers are used.")
+    return outcome, decision, results
+
+
+def runs_md(sel, outcome):
+    """One markdown line on the runs used and the alongside variant."""
+    line = f"Runs: {', '.join(sel['primary']) or 'none'} ({sel['source']}; {sel['note']})."
+    al = outcome.get("alongside")
+    if al:
+        line += (f" Alongside without {', '.join(al['without'])}: "
+                 + ("decisions differ for " + ", ".join(al["decisions_differ"]) if al["decisions_differ"]
+                    else "same decisions") + ".")
+    return line
 
 
 def month_of(date):
@@ -98,6 +232,11 @@ def write_check(out_dir, check_id, title, outcome, decision, results, md_lines):
 def gate_rule(check_id):
     from research.step0 import report
     return report.gate_rule(check_id)
+
+
+# sysdirs with one Solver proposal per decision (no critic rounds): DEBATE = r(H(p_final)) - r(H(p1)) is 0
+# by construction there, and the report says so instead of printing a zero interval as if it were measured
+NO_DEBATE = ("harness", "memory", "base", "memlog")
 
 
 def fmt(x, nd=2):
@@ -122,10 +261,21 @@ def md_table(header, rows):
 def ci_mean(y, clusters, B=9999, seed=0, scale=1.0):
     """Month-clustered wild bootstrap mean (research.common.stats), values
     multiplied by scale (100 turns decimal returns into pp). Compact dict:
-    mean, se, t, p (two-sided WCR), ci95 [lo, hi], n, n_clusters."""
+    mean, se, t, p (two-sided WCR), ci95 [lo, hi], n, n_clusters.
+    Non-finite values (a missing price or cell) are dropped before the
+    statistics, which refuse them, and counted in n_dropped_nonfinite."""
     y = np.asarray(y, dtype=float) * scale
+    clusters = list(clusters)
+    if len(clusters) != len(y):
+        raise ValueError(f"ci_mean: {len(y)} values but {len(clusters)} clusters")
+    keep = np.isfinite(y)
+    n_dropped = int((~keep).sum())
+    if n_dropped:
+        y = y[keep]
+        clusters = [c for c, k in zip(clusters, keep) if k]
     out = {"mean": float(y.mean()) if len(y) else None, "se": None, "t": None, "p": None, "ci95": [None, None],
-           "n": int(len(y)), "n_clusters": len(set(clusters)) if len(y) else 0}
+           "n": int(len(y)), "n_clusters": len(set(clusters)) if len(y) else 0,
+           "n_dropped_nonfinite": n_dropped}
     if len(y) == 0 or out["n_clusters"] < 2:
         return out
     r = S.wild_cluster_bootstrap_mean(y, list(clusters), B=B, seed=seed)
@@ -289,7 +439,14 @@ class HarnessCache:
 
 class Campaign:
     """Cells, loaded files, universes and per-period returns of a campaign,
-    with caches. Anything missing is recorded in self.missing (never raised)."""
+    with caches. Anything missing is recorded in self.missing (never raised).
+
+    Only usable cells enter an analysis (usable()): complete by the campaign
+    driver's rule (cell.complete: ReAct results_raw.json and PROVENANCE; ace
+    results.json and a manifest with status complete) and covering their
+    window (logged decision dates = the engine's rebalance dates, daily file
+    from the window's first to its last common trading day). Every skipped
+    cell is named in self.missing."""
 
     def __init__(self, campaign_dir, runs=None, exclude_runs=(), cache_dir=None, info_lag=None):
         self.dir = os.path.abspath(campaign_dir)
@@ -313,11 +470,118 @@ class Campaign:
                 self.note(f"{r}: cannot read run files: {exc}")
         self.info_lag = info_lag
         self._loaded, self._universes, self._harness, self._rets, self._rows = {}, {}, {}, {}, {}
-        self._recovered = {}
+        self._recovered, self._usable, self._files_ok, self._fallback = {}, {}, {}, set()
+
+    def subset(self, runs):
+        """A view of this campaign restricted to runs (in this campaign's
+        order), sharing every cache and the missing list."""
+        view = copy.copy(self)
+        keep = set(runs)
+        view.runs = [r for r in self.runs if r in keep]
+        view.cells = [c for c in self.cells if c.run in keep]
+        return view
 
     def note(self, text):
         if text not in self.missing:
             self.missing.append(text)
+
+    def usable(self, cell, prices=True):
+        """True when the cell may enter an analysis (see the class docstring),
+        else False with a note. prices=False skips the check that needs the
+        price snapshot (the daily file's first and last day against the
+        common trading days), for analyses that read only the logs."""
+        key = (cell.key, bool(prices))
+        if key in self._usable:
+            return self._usable[key]
+        name = f"{cell.run}/{cell.universe}/{cell.sysdir}"
+        why = self._file_check(cell)
+        if why is None and prices:
+            loaded = self.load(cell)
+            daily = loaded.get("results") if cell.kind == "ace" else loaded.get("daily_nav")
+            u = self.universe(cell)
+            if u is not None and (cell.kind == "ace" or (cell.key not in self._fallback)):
+                start, end = C.cell_window(cell, loaded)
+                common = u.common_trading_days(start, end)
+                first, last = daily[0].get("date"), daily[-1].get("date")
+                if first != common[0] or last != common[-1]:
+                    why = (f"daily file runs {first} to {last}, the window's common trading days run "
+                           f"{common[0]} to {common[-1]}")
+        if why:
+            self.note(f"{name}: {why}; skipped")
+        self._usable[key] = why is None
+        return self._usable[key]
+
+    def _file_check(self, cell):
+        """The part of usable() that reads only the cell's own files (cached):
+        None when it passes, else the reason."""
+        cache = self._files_ok
+        if cell.key in cache:
+            return cache[cell.key]
+        why = None
+        try:
+            miss = cell.missing()
+        except Exception as exc:  # noqa: BLE001  e.g. a manifest cut short
+            miss = [f"unreadable manifest ({type(exc).__name__}: {exc})"]
+        if miss:
+            why = "incomplete cell (" + "; ".join(miss) + ")"
+        else:
+            loaded = self.load(cell)
+            if loaded is None:
+                why = "files cannot be loaded"
+            else:
+                if cell.kind == "ace":
+                    decs, daily = loaded.get("decisions") or [], loaded.get("results") or []
+                else:
+                    decs, daily = loaded.get("rebalances") or [], loaded.get("daily_nav") or []
+                days = [str(d.get("date")) for d in daily]
+                logged = [d.get("date") for d in decs]
+                expected = rebalance_dates(days)
+                if not decs or not daily:
+                    why = "no logged decisions or no daily values"
+                elif logged != expected:
+                    why = (f"logged decisions ({len(logged)}, {logged[0]} to {logged[-1]}) differ from the rebalance "
+                           f"dates of its own daily file ({len(expected)})")
+        cache[cell.key] = why
+        return why
+
+    def window_of_run(self, run):
+        """(start, end) of a run: RUN_CONFIG, else the first loadable ace cell's
+        manifest, else 2024."""
+        cfg = (self.run_info.get(run) or {}).get("run_config") or {}
+        if cfg.get("start") and cfg.get("end"):
+            return cfg["start"], cfg["end"]
+        for c in self.cells:
+            if c.run == run and c.kind == "ace" and self.load(c) is not None:
+                return self.window(c)
+        return "2024-01-01", "2024-12-31"
+
+    def run_universe(self, run, universe, info_lag=0):
+        """MarketUniverse of (run, universe) on the ace snapshot, built from the
+        run's ASSET_ORDER line (no cell file needed; the first loadable ace
+        manifest's tickers when ASSET_ORDER lacks the universe). The same
+        object as camp.universe() of that run's ace cells. None, with a note,
+        when tickers or price files are missing."""
+        tickers = ((self.run_info.get(run) or {}).get("asset_order") or {}).get(universe)
+        if not tickers:
+            for c in self.cells:
+                if c.run == run and c.universe == universe and c.kind == "ace":
+                    man = (self.load(c) or {}).get("manifest") or {}
+                    if man.get("tickers"):
+                        tickers = man["tickers"]
+                        break
+        if not tickers:
+            self.note(f"{run}/{universe}: no tickers (ASSET_ORDER or manifest)")
+            return None
+        start, end = self.window_of_run(run)
+        key = (tuple(t.upper() for t in tickers), "ace", start, end, int(info_lag or 0))
+        if key not in self._universes:
+            try:
+                frames = C.load_frames(self.cache_dir, tickers, "ace", start, end)
+                self._universes[key] = C.make_universe(tickers, frames, info_lag=int(info_lag or 0))
+            except FileNotFoundError as exc:
+                self.note(f"{run}/{universe} (ace): {str(exc).splitlines()[0]}")
+                self._universes[key] = None
+        return self._universes[key]
 
     @property
     def universes(self):
@@ -380,8 +644,11 @@ class Campaign:
                         frames = C.load_frames(self.cache_dir, tickers, "ace", start, end)
                         self._universes[key] = C.make_universe(tickers, frames, info_lag=0)
                         self.note(f"{cell.run}/{cell.universe} ({cell.price_source}): using the ace snapshot instead")
+                        self._fallback.add(key)
                     except FileNotFoundError:
                         pass
+        if key in self._fallback:
+            self._fallback.add(cell.key)
         u = self._universes[key]
         if u is not None and man:
             try:
@@ -406,6 +673,9 @@ class Campaign:
     def rows(self, cell):
         """Per-decision rows of a cell (cached): see decision_rows."""
         if cell.key not in self._rows:
+            if not self.usable(cell):
+                self._rows[cell.key] = []
+                return self._rows[cell.key]
             try:
                 self._rows[cell.key] = decision_rows(self, cell)
             except Exception as exc:  # noqa: BLE001  a malformed cell must not stop the analysis
@@ -413,6 +683,13 @@ class Campaign:
                           f"{type(exc).__name__}: {exc}")
                 self._rows[cell.key] = []
         return self._rows[cell.key]
+
+
+def rebalance_dates(days):
+    """engine_monthly's rebalance rule (campaign.decision_dates_from_days) on
+    YYYY-MM-DD strings: every day whose month number differs from the previous
+    day's. String slicing instead of pandas parsing (about 1000x faster)."""
+    return [d for i, d in enumerate(days) if i > 0 and d[5:7] != days[i - 1][5:7]]
 
 
 def equity_share(w, assets):
@@ -670,7 +947,8 @@ def harness_gate(incr, n_expected=6):
 
 
 def path_ladder(camp):
-    """Per (run, universe): EW and H(EW) total returns (ace snapshot) and each
+    """Per (run, universe): EW and H(EW) total returns on the ace snapshot of
+    the run's ASSET_ORDER tickers (no cell file needed) and each usable
     cell's own total return. Percent."""
     out = {}
     for run in camp.runs:
@@ -679,21 +957,19 @@ def path_ladder(camp):
             if not cells:
                 continue
             entry = {"systems": {}}
-            ace = next((c for c in cells if c.kind == "ace"), None)
-            if ace is not None:
-                u = camp.universe(ace)
-                if u is not None:
-                    start, end = camp.window(ace)
-                    closes = C.close_matrix(u, start, end)
-                    ew = _ew(u)
-                    hc = camp.harness(u)
-                    for name, fn in (("EW", lambda d, s: ew), ("H(EW)", lambda d, s: hc.apply(ew, d))):
-                        sim = C.simulate_nav(closes, fn)
-                        entry[name] = (sim["nav"][-1] / sim["nav"][0] - 1.0) * 100.0
-                    entry["price_source"] = "ace"
+            u = camp.run_universe(run, uni)
+            if u is not None:
+                start, end = camp.window_of_run(run)
+                closes = C.close_matrix(u, start, end)
+                ew = _ew(u)
+                hc = camp.harness(u)
+                for name, fn in (("EW", lambda d, s: ew), ("H(EW)", lambda d, s: hc.apply(ew, d))):
+                    sim = C.simulate_nav(closes, fn, universe=u)  # u's info lag decides what a policy sees
+                    entry[name] = (sim["nav"][-1] / sim["nav"][0] - 1.0) * 100.0
+                entry["price_source"] = "ace"
             for c in cells:
                 loaded = camp.load(c)
-                if not loaded:
+                if not loaded or not camp.usable(c):
                     continue
                 if c.kind == "ace" and loaded.get("results"):
                     res = loaded["results"]
@@ -740,8 +1016,9 @@ def sweep_tables(srows, B, seed):
     df = pd.DataFrame(srows)
     res = {"by_system": {}, "memory_minus_twin": {}, "pooled_memory_minus_twin": {}, "pooled_pairs": [],
            "pooled_logged_only": {}, "pooled_logged_only_pairs": [],
-           "note": ("pooled = every memory system against its first twin present; HARNESS proposals are rebuilt "
-                    "from its executed weights (exact up to the cash level, see harness_pre_overlay); "
+           "note": ("pooled = every memory system against its first twin present; memlog (a rerun of "
+                    "HARNESS+MEMORY) is pooled only in a (run, universe) without memory data; HARNESS proposals are "
+                    "rebuilt from its executed weights (exact up to the cash level, see harness_pre_overlay); "
                     "pooled_logged_only uses only twins whose proposals are logged (ace cells)")}
     if df.empty:
         return res, df
@@ -752,6 +1029,7 @@ def sweep_tables(srows, B, seed):
             "mean_pp": float(g["r"].mean() * 100.0), "n": int(len(g))}
     res["by_system"] = dict(sorted(res["by_system"].items(), key=lambda kv: order.index(kv[0])))
     present = set(df["sysdir"])
+    have = set(map(tuple, df[["sysdir", "run", "universe"]].drop_duplicates().to_numpy().tolist()))
     pooled, logged = {}, {}
     for m in MEMORY_SYSDIRS:
         if m not in present:
@@ -762,10 +1040,7 @@ def sweep_tables(srows, B, seed):
                 continue
             pair = f"{m}-{t}"
             is_logged = C.SYSDIRS[t].kind == "ace"
-            if first:
-                res["pooled_pairs"].append(pair)
-            if first_logged and is_logged:
-                res["pooled_logged_only_pairs"].append(pair)
+            n_pooled = 0
             for (prop, exposure, lam), g in df[df["sysdir"].isin([m, t])].groupby(["proposal", "exposure", "lam"]):
                 wide = g.pivot_table(index=["run", "universe", "date", "month"], columns="sysdir", values="r")
                 wide = wide.dropna(subset=[m, t]).reset_index()
@@ -775,11 +1050,17 @@ def sweep_tables(srows, B, seed):
                 key = f"{prop}|exposure_{'on' if exposure else 'off'}"
                 res["memory_minus_twin"].setdefault(pair, {}).setdefault(key, {})[f"{lam:g}"] = ci_mean(
                     d, wide["month"].tolist(), B, seed, 100.0)
-                part = pd.DataFrame({"d": d, "month": wide["month"]})
-                if first:
+                inpool = np.array([pooled_in(m, r, u, have) for r, u in zip(wide["run"], wide["universe"])], bool)
+                part = pd.DataFrame({"d": d, "month": wide["month"]})[inpool]
+                n_pooled = max(n_pooled, int(inpool.sum()))
+                if first and len(part):
                     pooled.setdefault((key, lam), []).append(part)
-                if first_logged and is_logged:
+                if first_logged and is_logged and len(part):
                     logged.setdefault((key, lam), []).append(part)
+            if first and n_pooled:
+                res["pooled_pairs"].append(pair)
+            if first_logged and is_logged and n_pooled:
+                res["pooled_logged_only_pairs"].append(pair)
             first = False
             first_logged = first_logged and not is_logged
     for target, store in (("pooled_memory_minus_twin", pooled), ("pooled_logged_only", logged)):
@@ -826,8 +1107,8 @@ def sweep_gate(st):
     return outcome, decision
 
 
-def run(campaign, out, boot=9999, seed=0):
-    camp = Campaign(campaign)
+def analyse(camp, boot=9999, seed=0):
+    """The 0.4 analysis on camp: {outcome, decisions, decision, results}."""
     lrows, mismatches, fast = ladder_rows(camp)
     incr = increments_table(lrows, boot, seed)
     hg_outcome, hg_decision = harness_gate(incr)
@@ -839,13 +1120,25 @@ def run(campaign, out, boot=9999, seed=0):
     ace = [r for r in lrows if r["sysdir"] != "harness" and r.get("r_h_pfinal") is not None]
     nav_err = [abs(r["r_exec"] - r["r_logged"]) for r in lrows]
     harness_rows = [r for r in lrows if r["sysdir"] == "harness"]
+    checked = len(ace) > 0
     integrity = {
         "n_ace_decisions": len(ace), "n_mismatches": len(mismatches), "tolerance": INTEGRITY_TOL,
         "max_abs_diff": max((abs(r["r_h_pfinal"] - r["r_exec"]) for r in ace), default=None),
-        "mismatches": mismatches, "cached_harness_equals_ConvictionHarness": bool(fast) and all(fast),
+        "mismatches": mismatches, "cached_harness_equals_ConvictionHarness": (bool(fast) and all(fast)) if checked
+        else None,
         "max_abs_r_exec_minus_logged_nav_ratio": max(nav_err, default=None),
-        "passed": len(mismatches) == 0 and (all(fast) if fast else True),
+        # None (not checked) when no ace decision could be replayed: 0 of 0 is not a pass
+        "passed": (len(mismatches) == 0 and bool(fast) and all(fast)) if checked else None,
     }
+    if not checked:
+        integ_decision = "not checked: no ace decisions could be replayed"
+    elif integrity["passed"]:
+        integ_decision = "H(p_final) equals the executed return in every ace decision"
+    else:
+        integ_decision = ("FAILED: H(p_final) differs from the executed return in some ace decisions"
+                          + ("" if all(fast) else " and the cached harness differs from ConvictionHarness")
+                          + "; see results.integrity")
+    integ_counts = f" ({len(ace) - len(mismatches)} of {len(ace)})" if checked else ""
     react_replay = {}
     for cell in camp.cells:
         if cell.sysdir == "harness" and camp.rows(cell):
@@ -866,49 +1159,95 @@ def run(campaign, out, boot=9999, seed=0):
                                            "pre_overlay_level_identified", "pre_overlay_shape_l1_from_ew_pp",
                                            "n_held"]].to_dict("records")}
     outcome = {"framing": hg_outcome, "sweep": sg_outcome, "integrity_H_pfinal_equals_exec": integrity["passed"]}
-    decisions = {"framing": hg_decision, "sweep": sg_decision,
+    decisions = {"framing": hg_decision, "sweep": sg_decision, "integrity": integ_decision,
                  "live_harness": "live runs keep the harness unchanged (the rule applies either way)"}
-    decision = (f"Framing: {hg_decision}. Sweep: {sg_decision}. Live runs keep the harness unchanged.")
+    decision = (f"Framing: {hg_decision}. Sweep: {sg_decision}. Live runs keep the harness unchanged. "
+                f"Integrity: {integ_decision}{integ_counts}.")
     results = {"units": "pp per month (decision to next decision), net of 15 bps on turnover from pre_weights",
                "price_sources": {"ace cells, EW, H(EW)": "ace", "HARNESS cells and H_R(EW)": "yesharnessgpt"},
-               "decisions": decisions, "integrity": integrity, "increments": incr, "path_ladder_pct": paths,
-               "harness_pre_overlay": pre_overlay, "sweep": st,
+               "runs": list(camp.runs), "decisions": decisions, "integrity": integrity, "increments": incr,
+               "path_ladder_pct": paths, "harness_pre_overlay": pre_overlay, "sweep": st,
                "sweep_harness_reproduction_max_l1_pp": max(repro, default=None),
-               "lambdas": list(LAMBDAS), "boot": boot, "seed": seed, "missing": camp.missing,
-               "generated_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-               "campaign": camp.dir}
-    gate = {"rule": gate_rule(CHECK_ID), "outcome": outcome, "decision": decision}
-    write_check(out, CHECK_ID, TITLE, outcome, decision, results, _markdown(gate, results))
-    return {"check": CHECK_ID, "gate": gate, "results": results}
+               "lambdas": list(LAMBDAS), "boot": boot, "seed": seed}
+    return {"outcome": outcome, "decisions": decisions, "decision": decision, "results": results}
 
 
-def _markdown(gate, res):
-    L = ["Units: pp per month, net of 15 bps on turnover, at each cell's own state. 95% CIs are "
-         "month-clustered wild bootstrap intervals.", ""]
+def run(campaign, out, boot=9999, seed=0, exclude_runs=None, integrity=None):
+    """0.4 on campaign; runs chosen by select_runs (gates.md 0.1). With
+    exclude_runs the check id gets the suffix _excl_<runs>."""
+    cid = CHECK_ID + variant_suffix(exclude_runs)
+    base = Campaign(campaign)
+    sel = select_runs(base, out, exclude_runs, integrity)
+    prim = analyse(base.subset(sel["primary"]), boot, seed)
+    alt = analyse(base.subset(sel["alongside"]), boot, seed) if sel["alongside"] else None
+    outcome, decision, results = combine_variants(prim, alt, sel, drop=("harness_pre_overlay", "path_ladder_pct"))
+    results.update(missing=base.missing, campaign=base.dir,
+                   generated_utc=datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
+    gate = {"rule": gate_rule(cid), "outcome": outcome, "decision": decision}
+    write_check(out, cid, TITLE + (f" (excluding {', '.join(sorted(exclude_runs))})" if exclude_runs else ""),
+                outcome, decision, results, _markdown(gate, results, sel))
+    return {"check": cid, "gate": gate, "results": results}
+
+
+def fit_budget(sections, budget):
+    """Join markdown sections [(priority, lines)] in order, dropping the
+    lowest-priority sections (highest number) until at most budget lines
+    remain, and say which were left out (they stay in the JSON)."""
+    keep = list(sections)
+    dropped = []
+    while sum(len(s[1]) for s in keep) > budget and any(p > 0 for p, _ in keep):
+        worst = max(range(len(keep)), key=lambda i: (keep[i][0], i))
+        dropped.append(next((ln for ln in keep[worst][1] if ln.strip()), "").lstrip("# ").strip())
+        keep.pop(worst)
+    out = [ln for _, lines in keep for ln in lines]
+    if dropped:
+        out += ["", "Left out of this summary for length (in the JSON): " + "; ".join(dropped) + "."]
+    return out
+
+
+def _markdown(gate, res, sel):
     integ = res["integrity"]
-    L.append(f"Integrity: H(p_final) equals the executed return in {integ['n_ace_decisions'] - integ['n_mismatches']}"
-             f" of {integ['n_ace_decisions']} ace decisions (tolerance 1e-9; max diff "
-             f"{fmt(integ['max_abs_diff'], 12)}). Cached harness = ConvictionHarness: "
-             f"{integ['cached_harness_equals_ConvictionHarness']}.")
-    L.append("")
-    L.append("## Increments, pooled over universes and runs")
+    head = ["Units: pp per month, net of 15 bps on turnover, at each cell's own state. 95% CIs are "
+            "month-clustered wild bootstrap intervals.", runs_md(sel, gate["outcome"]),
+            f"Integrity: {res['decisions']['integrity']} ({integ['n_ace_decisions'] - integ['n_mismatches']} of "
+            f"{integ['n_ace_decisions']}; tolerance 1e-9; max diff "
+            f"{fmt(integ['max_abs_diff'], 12)}; cached harness = ConvictionHarness: "
+            f"{integ['cached_harness_equals_ConvictionHarness']})."]
+    if res["missing"]:
+        head.append(f"Missing pieces ({len(res['missing'])}): " + "; ".join(res["missing"][:5])
+                    + (" ..." if len(res["missing"]) > 5 else ""))
+    fr = gate["outcome"]["framing"]
+    framing = ["", f"## HARNESS - H(EW) at HARNESS's state (gate; {fr['n_ci_contains_0']} of {fr['n_universes']} "
+                   "CIs contain 0)"]
+    framing += md_table(["universe", "mean", "95% CI", "contains 0"],
+                        [[u, fmt(v["mean"]), f"[{fmt(v['ci95'][0])}, {fmt(v['ci95'][1])}]", v["contains_0"]]
+                         for u, v in fr["harness_minus_h_ew_pp"].items()])
+    incr = ["", "## Increments, pooled over universes and runs"]
     rows = []
     for sysdir, v in res["increments"].items():
         p = v["pooled"]
-        rows.append([C.SYSDIRS[sysdir].label] + [f"{fmt(p[m]['mean'])} [{fmt(p[m]['ci95'][0])}, "
-                                                  f"{fmt(p[m]['ci95'][1])}]" for m in ("OVERLAY", "SELECTION",
-                                                                                       "DEBATE")]
-                    + [p["OVERLAY"]["n"]])
-    L += md_table(["system", "OVERLAY", "SELECTION", "DEBATE", "n"], rows)
-    L.append("")
-    fr = gate["outcome"]["framing"]
-    L.append(f"## HARNESS - H(EW) at HARNESS's state (gate; {fr['n_ci_contains_0']} of {fr['n_universes']} CIs "
-             "contain 0)")
-    L += md_table(["universe", "mean", "95% CI", "contains 0"],
-                  [[u, fmt(v["mean"]), f"[{fmt(v['ci95'][0])}, {fmt(v['ci95'][1])}]", v["contains_0"]]
-                   for u, v in fr["harness_minus_h_ew_pp"].items()])
-    L.append("")
-    L.append("## Path level: total return %, mean over runs (EW, H(EW) on the ace snapshot)")
+        cells = [f"{fmt(p[m]['mean'])} [{fmt(p[m]['ci95'][0])}, {fmt(p[m]['ci95'][1])}]"
+                 for m in ("OVERLAY", "SELECTION", "DEBATE")]
+        if sysdir in NO_DEBATE:  # one Solver proposal per decision: p_final = p1, DEBATE = 0 by construction
+            cells[2] = "0 (no debate)"
+        rows.append([C.SYSDIRS[sysdir].label] + cells + [p["OVERLAY"]["n"]])
+    incr += md_table(["system", "OVERLAY", "SELECTION", "DEBATE", "n"], rows)
+    sweep = ["", "## Sweep: memory minus twin, final proposals, exposure on (path level, own states)"]
+    lam_keys = [f"{x:g}" for x in LAMBDAS]
+    rows = []
+    for pair, v in res["sweep"]["memory_minus_twin"].items():
+        cells = v.get("final|exposure_on", {})
+        rows.append([pair] + [fmt(cells.get(k, {}).get("mean")) for k in lam_keys])
+    pooled = res["sweep"]["pooled_memory_minus_twin"].get("final|exposure_on", {})
+    rows.append(["pooled (first twin)"] + [fmt(pooled.get(k, {}).get("mean")) for k in lam_keys])
+    off = res["sweep"]["pooled_memory_minus_twin"].get("final|exposure_off", {})
+    rows.append(["pooled, exposure off"] + [fmt(off.get(k, {}).get("mean")) for k in lam_keys])
+    sweep += md_table(["pair"] + [f"lam={k}" for k in lam_keys], rows)
+    sw = gate["outcome"]["sweep"]
+    sweep.append(f"Gate pools {', '.join(sw.get('pairs') or []) or '-'}; with logged twins only "
+                 f"({', '.join(sw.get('logged_only_pairs') or []) or '-'}) memory is below at every setting: "
+                 f"{sw.get('logged_only_below_at_every_setting', '-')}.")
+    path = ["", "## Path level: total return %, mean over runs (EW, H(EW) on the ace snapshot)"]
     by_uni = {}
     for key, e in res["path_ladder_pct"].items():
         uni = key.split("/", 1)[1]
@@ -921,34 +1260,15 @@ def _markdown(gate, res):
             return fmt(np.mean(vals), 1) if vals else "-"
         rows.append([uni, m(lambda e: e.get("EW")), m(lambda e: e.get("H(EW)"))]
                     + [m(lambda e, s=s: e["systems"].get(s)) for s in sysdirs])
-    L += md_table(["universe", "EW", "H(EW)"] + [C.SYSDIRS[s].label for s in sysdirs], rows)
-    L.append("")
-    L.append("## Sweep: memory minus twin, final proposals, exposure on (path level, own states)")
-    lam_keys = [f"{x:g}" for x in LAMBDAS]
-    rows = []
-    for pair, v in res["sweep"]["memory_minus_twin"].items():
-        cells = v.get("final|exposure_on", {})
-        rows.append([pair] + [fmt(cells.get(k, {}).get("mean")) for k in lam_keys])
-    pooled = res["sweep"]["pooled_memory_minus_twin"].get("final|exposure_on", {})
-    rows.append(["pooled (first twin)"] + [fmt(pooled.get(k, {}).get("mean")) for k in lam_keys])
-    off = res["sweep"]["pooled_memory_minus_twin"].get("final|exposure_off", {})
-    rows.append(["pooled, exposure off"] + [fmt(off.get(k, {}).get("mean")) for k in lam_keys])
-    L += md_table(["pair"] + [f"lam={k}" for k in lam_keys], rows)
-    sw = gate["outcome"]["sweep"]
-    L.append(f"Gate pools {', '.join(sw.get('pairs') or []) or '-'}; with logged twins only "
-             f"({', '.join(sw.get('logged_only_pairs') or []) or '-'}) memory is below at every setting: "
-             f"{sw.get('logged_only_below_at_every_setting', '-')}.")
+    path += md_table(["universe", "EW", "H(EW)"] + [C.SYSDIRS[s].label for s in sysdirs], rows)
     po = res.get("harness_pre_overlay") or {}
+    pre = []
     if po:
-        L.append("")
-        L.append(f"HARNESS pre-overlay reconstruction: {po['n']} decisions, cash level identified in "
-                 f"{fmt(po['level_identified_share'] * 100, 0)}%, shape within 0.5pp of EW in "
-                 f"{fmt(po['near_ew_share_0.5pp'] * 100, 0)}%, max reproduction error "
-                 f"{fmt(po['max_reproduction_l1_pp'], 6)} pp.")
-    if res["missing"]:
-        L += ["", f"Missing pieces ({len(res['missing'])}): " + "; ".join(res["missing"][:5])
-              + (" ..." if len(res["missing"]) > 5 else "")]
-    return L[:56]
+        pre = ["", f"HARNESS pre-overlay reconstruction: {po['n']} decisions, cash level identified in "
+                   f"{fmt(po['level_identified_share'] * 100, 0)}%, shape within 0.5pp of EW in "
+                   f"{fmt(po['near_ew_share_0.5pp'] * 100, 0)}%, max reproduction error "
+                   f"{fmt(po['max_reproduction_l1_pp'], 6)} pp."]
+    return fit_budget([(0, head), (0, framing), (2, incr), (1, sweep), (3, path), (4, pre)], 56)
 
 
 def main(argv=None):
@@ -957,9 +1277,13 @@ def main(argv=None):
     ap.add_argument("--out", required=True)
     ap.add_argument("--boot", type=int, default=9999)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--exclude_runs", nargs="*", default=[],
+                    help="leave these runs out (check id gets _excl_<runs>); without it the runs follow 0.1's verdicts")
+    ap.add_argument("--integrity", default=None, help="0.1_integrity.json to read (default: OUT/0.1_integrity.json)")
     args = ap.parse_args(argv)
-    res = run(args.campaign, args.out, boot=args.boot, seed=args.seed)
-    print(f"[{CHECK_ID}] {res['gate']['decision']}")
+    res = run(args.campaign, args.out, boot=args.boot, seed=args.seed, exclude_runs=tuple(args.exclude_runs),
+              integrity=args.integrity)
+    print(f"[{res['check']}] {res['gate']['decision']}")
     return 0
 
 

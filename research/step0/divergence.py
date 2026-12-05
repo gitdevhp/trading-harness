@@ -21,9 +21,11 @@ storage or freeze rule) is by design: it is not a divergence, but the
 histories differ from then on. When both cells have _requests.jsonl, the
 request and reply hashes give an exact classification instead.
 
---stage1 DIR summarises Stage 1 determinism pilots in DIR/determinism/*/ (via
-research.stage1.determinism_compare when importable, else a built-in
-bit-identity comparison). --logs DIR greps the jobs' vLLM logs for their flags.
+--stage1 DIR applies the stage1_pilot rule to the pilot run_stage1.sh
+JOB=determinism writes (DIR/determinism/{A1,B1,A2,A3,B3,A4}/, report.json):
+research.stage1.determinism_compare.pilot_summary on the pair results; see
+summarise_stage1. --logs DIR reads the jobs' vLLM startup lines (version,
+enable_prefix_caching).
 Writes OUT/0.3_determinism.json and OUT/0.3_determinism.md.
 """
 import argparse
@@ -131,12 +133,23 @@ class El:
         return {"a": self.a, "b": self.b}
 
 
+def submitted_round(rec):
+    """The round whose proposal was executed: governance.submitted_round when
+    logged (autogov_v2 systems), else the last round (intra, dual)."""
+    k = (rec.get("governance") or {}).get("submitted_round")
+    return int(k) if k else len(rec.get("rounds") or [])
+
+
 def month_elements(spec, ra, rb):
     """Elements of one month in request order, and the by-design differences:
-    (els, loop_by_design, store_by_design, slow_by_design).
+    (els, loop_by_design, store_by_design, slow_by_design, submit_by_design).
     loop: the fast loops ran different rounds (stop rules); store: the storage
     rules can differ (REMO vs AUTOGOV after an accept); slow: the slow loop ran
-    in only one cell (freeze, or the memoryless twin)."""
+    in only one cell (freeze, or the memoryless twin); submit: the stop rules
+    also changed which proposal was executed (a different submitted round, or
+    a submitted round only one cell ran). When the loops differ by design but
+    both cells submitted the same compared round, executed is still compared
+    as an ordinary element (its inputs: that proposal and the risk params)."""
     els, loop_bd, store_bd, slow_bd = [], [], [], []
     ga, gb = ra.get("governance") or {}, rb.get("governance") or {}
     if spec.memory == "both":
@@ -147,9 +160,11 @@ def month_elements(spec, ra, rb):
     elif spec.memory == "hidden_a" and _fp(ra, MEMORY_ROLES):
         slow_bd.append(f"{spec.a} made Reflector/Curator calls before the fast loop")
     rounds_a, rounds_b = ra.get("rounds") or [], rb.get("rounds") or []
+    n_compared = 0  # round proposals compared in both cells
     for i in range(min(len(rounds_a), len(rounds_b))):
         x, y = rounds_a[i], rounds_b[i]
         els.append(El("proposal", i + 1, x.get("allocations"), y.get("allocations")))
+        n_compared = i + 1
         if x.get("reviewed") and y.get("reviewed"):
             els.append(El("review", i + 1, _review(x), _review(y)))
         elif bool(x.get("reviewed")) != bool(y.get("reviewed")):
@@ -157,6 +172,12 @@ def month_elements(spec, ra, rb):
             break
     if len(rounds_a) != len(rounds_b):
         loop_bd.append(f"rounds {len(rounds_a)} vs {len(rounds_b)}")
+    submit_bd = False
+    if loop_bd:
+        ka, kb = submitted_round(ra), submitted_round(rb)
+        submit_bd = not (ka == kb and 1 <= ka <= n_compared)
+        if not submit_bd:  # same submitted proposal, compared above: executed is not by design
+            els.append(El("executed", None, ra.get("executed"), rb.get("executed")))
     if spec.name == "remo-autogov" and (ra.get("admitted") or rb.get("admitted")):
         stores = [r.get("should_store") for r in rounds_a + rounds_b if r.get("reviewed")]
         if any(s is False for s in stores) or ra.get("admitted") != rb.get("admitted"):
@@ -171,11 +192,13 @@ def month_elements(spec, ra, rb):
             if spec.memory != "both" or not slow_bd:
                 roles = None if spec.memory == "both" else FAST_ROLES
                 els.append(El("calls", None, _fp(ra, roles), _fp(rb, roles)))
-    return els, loop_bd, store_bd, slow_bd
+    return els, loop_bd, store_bd, slow_bd, submit_bd
 
 
 def _memory_same(spec, ra, rb, prior_same, slow_by_design, slow_equal):
-    """True / False / None (unknown) for 'the memory shown was identical'."""
+    """True / False / None (unknown) for 'the memory shown was identical' to
+    the fast loop (after this month's slow loop). The slow loop's own input
+    memory is handled in compare_pair."""
     if spec.memory == "none":
         return True
     if spec.memory == "hidden_a":
@@ -203,13 +226,17 @@ def _classify(inputs, history_same):
 
 
 def _window(spec, recs_a):
-    """Index of the first month outside the comparison window."""
+    """(index of the first month outside the comparison window, its date,
+    problem). problem names a missing field when the window cannot be found."""
     if spec.window != "before_visible":
-        return len(recs_a), None
+        return len(recs_a), None, None
+    if recs_a and not any("n_visible" in (r.get("governance") or {}) for r in recs_a):
+        return 0, None, (f"no {spec.a} record carries governance.n_visible, so the months before memory is first "
+                         f"shown cannot be found")
     for i, r in enumerate(recs_a):
         if ((r.get("governance") or {}).get("n_visible") or 0) > 0:
-            return i, r["date"]
-    return len(recs_a), None
+            return i, r["date"], None
+    return len(recs_a), None, None
 
 
 def compare_pair(spec, la, lb):
@@ -217,7 +244,7 @@ def compare_pair(spec, la, lb):
     ra_all, rb_all = la["decisions"] or [], lb["decisions"] or []
     dates_b = {r["date"]: r for r in rb_all}
     common = [r for r in ra_all if r["date"] in dates_b]
-    stop, first_visible = _window(spec, common)
+    stop, first_visible, window_problem = _window(spec, common)
     months = common[:stop]
     data_same = None
     ha, hb = (la.get("manifest") or {}).get("data_hash"), (lb.get("manifest") or {}).get("data_hash")
@@ -227,13 +254,15 @@ def compare_pair(spec, la, lb):
            "dates_only_in_a": sorted(set(r["date"] for r in ra_all) - set(dates_b)),
            "dates_only_in_b": sorted(set(dates_b) - set(r["date"] for r in ra_all)),
            "data_hash_same": data_same, "levels": {lv: None for lv in LEVELS}, "by_design": [],
-           "history_differs_from": None}
+           "history_differs_from": None, "window_problem": window_problem}
+    if window_problem:
+        res["n_months"] = len(common)  # the pair has months; which of them to compare is unknown
     prior_same = True  # every earlier month identical, no by-design difference
     for m, ra in enumerate(months):
         rb = dates_b[ra["date"]]
         fmt_a, exact_a = _state(ra)
         fmt_b, exact_b = _state(rb)
-        els, loop_bd, store_bd, slow_bd = month_elements(spec, ra, rb)
+        els, loop_bd, store_bd, slow_bd, submit_bd = month_elements(spec, ra, rb)
         slow_el = next((e for e in els if e.kind == "slow_loop_calls"), None)
         slow_equal = slow_el.equal if slow_el is not None else not slow_bd
         mem_same = _memory_same(spec, ra, rb, prior_same, slow_bd, slow_equal)
@@ -250,7 +279,12 @@ def compare_pair(spec, la, lb):
                 pb = (rb.get("rounds") or [])[cause.round - 2]
                 prev_fb = (pa.get("feedback_full", pa.get("feedback")), pa.get("direction")) == \
                     (pb.get("feedback_full", pb.get("feedback")), pb.get("direction"))
-            inputs = {"state_shown": fmt_a == fmt_b, "memory_shown": mem_same, "previous_feedback": prev_fb}
+            memory_in = mem_same
+            if cause.kind == "slow_loop_calls":
+                # the Reflector reads the memory left by the previous month (compared there while
+                # prior_same holds) and last month's targets and prices, not this month's memory
+                memory_in = True if prior_same else None
+            inputs = {"state_shown": fmt_a == fmt_b, "memory_shown": memory_in, "previous_feedback": prev_fb}
             if data_same is not None:
                 inputs["price_data"] = data_same
             if cause.kind == "executed":  # the harness parameters (RiskTuner) are an input of execution
@@ -271,7 +305,7 @@ def compare_pair(spec, la, lb):
             if res["history_differs_from"] is None:
                 res["history_differs_from"] = {"date": ra["date"], "why": by_design[0]}
         ex_a, ex_b = ra.get("executed"), rb.get("executed")
-        if loop_bd and ex_a != ex_b and res["levels"]["executed"] is None:
+        if submit_bd and ex_a != ex_b and res["levels"]["executed"] is None:
             if verdict is not None:  # a round output differed first in this month
                 res["levels"]["executed"] = dict(verdict, element="executed")
             else:
@@ -357,28 +391,59 @@ def _cell_meta(cell, loaded, env_text):
             "request_log": bool(cell.files.get("requests"))}
 
 
-_FLAG_RE = re.compile(r"enable_prefix_caching|prefix.caching|non-default args|vLLM API server version|"
-                      r"batch_invariant|VLLM_BATCH_INVARIANT", re.I)
+_FLAG_RE = re.compile(r"enable_prefix_caching|enable-prefix-caching|prefix.caching|non-default args|"
+                      r"vLLM API server version|batch_invariant|VLLM_BATCH_INVARIANT", re.I)
+_PREFIX_RE = re.compile(r"enable_prefix_caching['\"]?\s*[=:]\s*['\"]?(\w+)", re.I)
+_PREFIX_FLAG_RE = re.compile(r"--(no-)?enable-prefix-caching\b")
+_VERSION_RE = re.compile(r"vLLM API server version\s*[:=]?\s*v?([0-9][\w.+-]*)", re.I)
+# the server is up and serving: the startup lines (engine config, flags) are all above this
+_STARTED_RE = re.compile(r"Application startup complete|Received request|POST /v1/", re.I)
+MAX_LOG_LINES = 200000  # per file; logs with every request can be GBs
+
+
+def _snippet(line, m, before=80, after=160):
+    lo, hi = max(0, m.start() - before), min(len(line), m.end() + after)
+    return ("..." if lo else "") + line[lo:hi].strip() + ("..." if hi < len(line) else "")
 
 
 def vllm_flags(log_dir, jobs):
-    """{job: [matching log lines]} from files in log_dir whose name contains the job id."""
+    """{job: {files, enable_prefix_caching, prefix_caching_flag, version, lines}}
+    from files in log_dir whose name contains the job id. Only the server's
+    startup part of each file is read (up to the first served request, at most
+    MAX_LOG_LINES lines). enable_prefix_caching is the value vLLM printed in
+    its engine config or non-default args; prefix_caching_flag is a
+    --[no-]enable-prefix-caching seen on a command line. lines keeps a window
+    around each match, so a setting printed deep inside a long config line is
+    kept."""
     out = {}
     if not log_dir or not os.path.isdir(log_dir):
         return out
     files = [p for p in glob.glob(os.path.join(log_dir, "**", "*"), recursive=True) if os.path.isfile(p)]
-    for job in sorted({str(j) for j in jobs if j}):
-        lines = []
+    for job in sorted({str(j) for j in jobs if j and str(j) != "None"}):
+        entry = {"files": [], "enable_prefix_caching": None, "prefix_caching_flag": None, "version": None,
+                 "lines": []}
         for p in files:
             if job not in os.path.basename(p):
                 continue
+            entry["files"].append(os.path.relpath(p, log_dir))
             with open(p, errors="replace") as f:
-                for line in f:
-                    if _FLAG_RE.search(line):
-                        lines.append(line.strip()[:300])
-                        if len(lines) >= 6:
-                            break
-        out[job] = lines
+                for n, line in enumerate(f):
+                    if n >= MAX_LOG_LINES or _STARTED_RE.search(line):
+                        break
+                    m = _PREFIX_RE.search(line)
+                    if m and entry["enable_prefix_caching"] is None:
+                        entry["enable_prefix_caching"] = m.group(1)
+                    m = _PREFIX_FLAG_RE.search(line)
+                    if m and entry["prefix_caching_flag"] is None:
+                        entry["prefix_caching_flag"] = m.group(0)
+                    m = _VERSION_RE.search(line)
+                    if m and entry["version"] is None:
+                        entry["version"] = m.group(1)
+                    for m in _FLAG_RE.finditer(line):
+                        if len(entry["lines"]) < 8:
+                            entry["lines"].append(_snippet(line, m))
+                        break
+        out[job] = entry
     return out
 
 
@@ -402,87 +467,216 @@ def _read_cell_dir(path):
             "requests": read("_requests.jsonl", True), "manifest": read("_manifest.json")}
 
 
+def compare_cell_dirs(path_a, path_b, label=None):
+    """Built-in bit-identity test (gates.md stage1_pilot) of two cell
+    directories: request and reply hashes of every call, executed weights of
+    every decision, daily NAV."""
+    a, b = _read_cell_dir(path_a), _read_cell_dir(path_b)
+    comp = {"label": label, "a": a["path"], "b": b["path"]}
+    if a["requests"] is not None and b["requests"] is not None:
+        comp["requests"] = compare_requests(a["requests"], b["requests"])
+        req_ok = comp["requests"]["class"] == "identical"
+    else:
+        comp["requests"] = None
+        req_ok = False
+        comp["note"] = "request log missing (run the pilot with --log_requests)"
+    ex_a = [(d["date"], d.get("executed")) for d in a["decisions"] or []]
+    ex_b = [(d["date"], d.get("executed")) for d in b["decisions"] or []]
+    comp["executed_identical"] = bool(ex_a) and ex_a == ex_b
+    nav_a = [(r["date"], r["portfolio_value"]) for r in a["results"] or []]
+    nav_b = [(r["date"], r["portfolio_value"]) for r in b["results"] or []]
+    comp["nav_identical"] = bool(nav_a) and nav_a == nav_b
+    comp["bit_identical"] = req_ok and comp["executed_identical"] and comp["nav_identical"]
+    return comp
+
+
 def compare_pilot(pilot_dir):
-    """Built-in bit-identity test of every cell in a pilot dir against the first."""
-    cells = [_read_cell_dir(p) for p in _find_cells(pilot_dir)]
+    """Built-in bit-identity test of every cell in one directory against the
+    first (a pilot directory that holds two or more cells)."""
+    cells = _find_cells(pilot_dir)
     out = {"pilot": os.path.basename(os.path.normpath(pilot_dir)), "path": pilot_dir,
-           "cells": [os.path.relpath(c["path"], pilot_dir) for c in cells], "comparisons": []}
+           "cells": [os.path.relpath(c, pilot_dir) for c in cells], "comparisons": []}
     if len(cells) < 2:
         out["bit_identical"] = None
         out["note"] = f"{len(cells)} cell(s) found; a pilot needs at least 2"
         return out
-    ref = cells[0]
-    ok_all = True
     for c in cells[1:]:
-        comp = {"a": os.path.relpath(ref["path"], pilot_dir), "b": os.path.relpath(c["path"], pilot_dir)}
-        if ref["requests"] is not None and c["requests"] is not None:
-            comp["requests"] = compare_requests(ref["requests"], c["requests"])
-            req_ok = comp["requests"]["class"] == "identical"
-        else:
-            comp["requests"] = None
-            req_ok = False
-            comp["note"] = "request log missing (run the pilot with --log_requests)"
-        ex_a = [(d["date"], d.get("executed")) for d in ref["decisions"] or []]
-        ex_b = [(d["date"], d.get("executed")) for d in c["decisions"] or []]
-        comp["executed_identical"] = bool(ex_a) and ex_a == ex_b
-        nav_a = [(r["date"], r["portfolio_value"]) for r in ref["results"] or []]
-        nav_b = [(r["date"], r["portfolio_value"]) for r in c["results"] or []]
-        comp["nav_identical"] = bool(nav_a) and nav_a == nav_b
-        comp["bit_identical"] = req_ok and comp["executed_identical"] and comp["nav_identical"]
-        ok_all = ok_all and comp["bit_identical"]
+        comp = compare_cell_dirs(cells[0], c)
+        comp["a"], comp["b"] = os.path.relpath(cells[0], pilot_dir), os.path.relpath(c, pilot_dir)
         out["comparisons"].append(comp)
-    out["bit_identical"] = ok_all
+    out["bit_identical"] = all(c["bit_identical"] for c in out["comparisons"])
     return out
 
 
+# run_stage1.sh JOB=determinism: one cell per directory, compared in these pairs
+# (labels as run_stage1.sh passes them to determinism_compare --label)
+STAGE1_PAIRS = (
+    ("A1", "A2", "A1 vs A2 (prefix caching on, same server, B1 in between)"),
+    ("A3", "A4", "A3 vs A4 (prefix caching off, same server, B3 in between)"),
+    ("A1", "A3", "A1 vs A3 (intra cell, prefix caching on vs off)"),
+    ("B1", "B3", "B1 vs B3 (memory cell, prefix caching on vs off)"),
+)
+PILOT_DECISIONS = {
+    "off_only": ("the pilot passes with prefix caching off (A3 vs A4 bit-identical; A1 vs A2 with caching on is "
+                 "not): a campaign may start with --no-enable-prefix-caching"),
+    "both": ("the pilot passes (A3 vs A4 bit-identical with prefix caching off; A1 vs A2 with caching on is too): "
+             "a campaign may start with --no-enable-prefix-caching"),
+    "off_alone": ("the pilot passes with prefix caching off (A3 vs A4 bit-identical; A1 vs A2 is missing): a "
+                  "campaign may start with --no-enable-prefix-caching"),
+    "fails": ("the pilot is not bit-identical with prefix caching off (A3 vs A4): do not start the campaign; take "
+              "the 0.3 branch for identical-history divergence (a duplicate BASE cell in every study, its gap "
+              "reported as the noise floor)"),
+}
+CONCURRENCY_NOTE = ("concurrent serving: run_stage1.sh runs no alone-vs-alongside-3 pilot, so by the stage1_pilot rule "
+                    "concurrent serving is not used")
+
+
+def _bit_identical(result, ext=None):
+    """Bit identity of one pair result: determinism_compare.bit_identical for
+    its result format, else the built-in comparison's flag (same test)."""
+    if "bit_identical" in result:
+        return bool(result["bit_identical"])
+    if ext is not None:
+        return bool(ext.bit_identical(result))
+    d = result.get("decisions") or {}
+    return bool(result.get("verdict_code") == "identical" and d.get("n_decisions_a") is not None
+                and d.get("n_executed_identical") == d.get("n_decisions_a") == d.get("n_decisions_b")
+                and d.get("nav_identical") is True)
+
+
+def _builtin_pilot_code(results):
+    """determinism_compare.pilot_summary's rule, for when that module cannot
+    be imported: (code, lines)."""
+    by = {str(r.get("label") or "").split(" (")[0]: r for r in results}
+    on, off = by.get("A1 vs A2"), by.get("A3 vs A4")
+    lines = [f"- {r.get('label')}: bit-identical {'yes' if _bit_identical(r) else 'no'}" for r in results]
+    if on is None or off is None:
+        return "incomplete", ["Pilot INCOMPLETE: A1 vs A2 and A3 vs A4 are both needed."] + lines
+    if _bit_identical(off) and not _bit_identical(on):
+        return "off_only", lines
+    if _bit_identical(off):
+        return "both", lines
+    return "fails", lines
+
+
+def _stage1_named_pairs(base, ext, out):
+    """Per-pair results for the run_stage1.sh layout, from determinism/report.json
+    when present, else by comparing the cell directories. Returns (results, source)."""
+    report_json = os.path.join(base, "report.json")
+    if os.path.exists(report_json):
+        try:
+            with open(report_json) as f:
+                results = json.load(f)
+            if isinstance(results, list):
+                return results, "determinism/report.json (written by run_stage1.sh)"
+            out["problems"].append(f"{report_json}: not a list of pair results")
+        except (OSError, ValueError) as exc:
+            out["problems"].append(f"{report_json}: {exc}")
+    results = []
+    for a, b, label in STAGE1_PAIRS:
+        pa, pb = os.path.join(base, a), os.path.join(base, b)
+        if not (os.path.isdir(pa) and os.path.isdir(pb)):
+            out["problems"].append(f"{label}: {a if not os.path.isdir(pa) else b} not found")
+            continue
+        try:
+            if ext is not None:
+                results.append(ext.compare_files(pa, pb, label=label))
+            else:
+                results.append(compare_cell_dirs(pa, pb, label=label))
+        except (OSError, ValueError, KeyError, IndexError) as exc:
+            out["problems"].append(f"{label}: {exc!r}")
+    src = ("research.stage1.determinism_compare.compare_files on the cell directories" if ext is not None
+           else "built-in comparison of the cell directories (research.stage1.determinism_compare not importable)")
+    return results, src
+
+
 def summarise_stage1(stage1_dir):
+    """The stage1_pilot gate from a Stage 1 output directory.
+
+    run_stage1.sh JOB=determinism writes one cell per directory
+    (determinism/{A1,B1,A2,A3,B3,A4}/) plus determinism/report.{md,json} and
+    report_summary.json. The verdict is research.stage1.determinism_compare
+    .pilot_summary on the per-pair results (report.json, or compare_files on
+    the pairs when report.json is missing); the stored report_summary.json is
+    used only when that module cannot be imported, and is cross-checked
+    otherwise. *.stale.* directories (cells moved aside by a rerun) are
+    ignored. A directory under determinism/ that itself holds two or more
+    cells is compared with the built-in bit-identity test (older layout)."""
     base = os.path.join(stage1_dir, "determinism")
-    pilots = sorted(p for p in glob.glob(os.path.join(base, "*")) if os.path.isdir(p))
-    out = {"dir": os.path.abspath(stage1_dir), "pilots": [], "method": None, "rule": gate_rule("stage1_pilot")}
-    if not pilots:
-        out["note"] = f"no pilot directories in {base}"
+    out = {"dir": os.path.abspath(stage1_dir), "pilots": [], "method": None, "rule": gate_rule("stage1_pilot"),
+           "problems": [], "code": None, "lines": [], "concurrency": CONCURRENCY_NOTE}
+    if not os.path.isdir(base):
+        out["note"] = f"no directory {base}"
         out["decision"] = "not applicable: no Stage 1 determinism pilot outputs"
         return out
     ext = None
     try:
         ext = importlib.import_module("research.stage1.determinism_compare")
-    except ImportError:
-        ext = None
+        if not all(callable(getattr(ext, n, None)) for n in ("compare_files", "pilot_summary", "bit_identical")):
+            out["problems"].append("research.stage1.determinism_compare lacks compare_files / pilot_summary / "
+                                   "bit_identical; built-in comparison used")
+            ext = None
     except Exception as exc:  # noqa: BLE001  a broken module is reported, the built-in test still runs
         out["external_import_error"] = repr(exc)
         ext = None
-    for p in pilots:
-        entry = None
+    subdirs = sorted(p for p in glob.glob(os.path.join(base, "*")) if os.path.isdir(p) and ".stale." not in p)
+    named = [p for p in subdirs if os.path.basename(p) in {x for pair in STAGE1_PAIRS for x in pair[:2]}]
+    multi = [p for p in subdirs if p not in named and len(_find_cells(p)) >= 2]
+    summary_json = os.path.join(base, "report_summary.json")
+    stored = None
+    if os.path.exists(summary_json):
+        try:
+            with open(summary_json) as f:
+                stored = json.load(f)
+        except (OSError, ValueError) as exc:
+            out["problems"].append(f"{summary_json}: {exc}")
+    code = None
+    if named or os.path.exists(os.path.join(base, "report.json")):
+        results, src = _stage1_named_pairs(base, ext, out)
+        for r in results:
+            out["pilots"].append({"pilot": r.get("label"), "a": r.get("a"), "b": r.get("b"),
+                                  "verdict": r.get("verdict") or (r.get("requests") or {}).get("class"),
+                                  "bit_identical": _bit_identical(r, ext), "method": src})
         if ext is not None:
-            for name in ("summarize", "summarise", "compare_dir", "compare"):
-                fn = getattr(ext, name, None)
-                if not callable(fn):
-                    continue
-                try:
-                    entry = {"pilot": os.path.basename(p), "path": p, "external": fn(p),
-                             "method": f"research.stage1.determinism_compare.{name}"}
-                    break
-                except TypeError:
-                    continue
-                except Exception as exc:  # noqa: BLE001  report, then fall back
-                    entry = {"pilot": os.path.basename(p), "external_error": f"{name}: {exc!r}"}
-                    break
-        builtin = compare_pilot(p)
-        if entry is None:
-            entry = builtin
-            entry["method"] = "built-in (research.stage1.determinism_compare not importable or no known function)"
+            code, lines = ext.pilot_summary(results)
+            out["method"] = f"research.stage1.determinism_compare.pilot_summary on {src}"
+            if stored and stored.get("code") not in (None, code):
+                out["problems"].append(f"report_summary.json says {stored.get('code')!r}, pilot_summary on the "
+                                       f"pair results says {code!r}; the latter is used")
+        elif stored and stored.get("code"):
+            code, lines = stored["code"], list(stored.get("lines") or [])
+            out["method"] = "determinism/report_summary.json (research.stage1.determinism_compare not importable)"
         else:
-            entry.update({k: v for k, v in builtin.items() if k not in entry})
+            code, lines = _builtin_pilot_code([r for r in results if r.get("label")])
+            out["method"] = f"built-in replica of pilot_summary's rule on {src}"
+        out["code"], out["lines"] = code, lines
+        if code == "incomplete":  # the gate needs only the caching-off pair
+            off = next((p for p in out["pilots"] if str(p["pilot"]).startswith("A3 vs A4")), None)
+            if off is not None:
+                code = "off_alone" if off["bit_identical"] else "fails"
+                out["problems"].append("A1 vs A2 (caching on) missing: the gate is read from A3 vs A4 alone")
+    for p in multi:  # older layout: one directory per pilot holding its cells
+        entry = compare_pilot(p)
+        entry["method"] = "built-in bit-identity test (directory holding two or more cells)"
         out["pilots"].append(entry)
-    verdicts = [e.get("bit_identical") for e in out["pilots"]]
-    if any(v is False for v in verdicts):
+    if code in PILOT_DECISIONS:
+        out["decision"] = PILOT_DECISIONS[code]
+    elif multi:
         bad = [e["pilot"] for e in out["pilots"] if e.get("bit_identical") is False]
-        out["decision"] = (f"pilot(s) {', '.join(bad)} not bit-identical: do not start the campaign; add a duplicate "
-                           f"BASE cell to every study and report its gap as the noise floor")
-    elif verdicts and all(v is True for v in verdicts):
-        out["decision"] = "every pilot is bit-identical: the campaign may start with --no-enable-prefix-caching"
+        if bad:
+            out["decision"] = (f"pilot(s) {', '.join(bad)} not bit-identical: {PILOT_DECISIONS['fails']}")
+        elif all(e.get("bit_identical") for e in out["pilots"]):
+            out["decision"] = ("every pilot is bit-identical: a campaign may start with "
+                               "--no-enable-prefix-caching")
+        else:
+            out["decision"] = "undetermined: a pilot has no bit-identity verdict"
+    elif code == "incomplete":
+        why = [x for x in out["problems"] if x.startswith("A3 vs A4")]
+        out["decision"] = ("undetermined: the pilot is incomplete ("
+                           + (why[0] if why else "A3 vs A4, prefix caching off, has not run") + ")")
     else:
-        out["decision"] = "undetermined: a pilot has fewer than 2 cells or no verdict"
+        out["note"] = f"no pilot cells in {base}"
+        out["decision"] = "not applicable: no Stage 1 determinism pilot outputs"
     return out
 
 
@@ -529,7 +723,10 @@ def analyse(campaign_dir, log_dir=None):
             else:
                 comp["requests"] = None
             anyl = comp["levels"]["any"]
-            if comp["requests"] is not None:
+            if comp.get("window_problem"):
+                comp["gate_class"] = "undetermined"
+                comp["gate_class_source"] = comp["window_problem"]
+            elif comp["requests"] is not None:
                 comp["gate_class"] = comp["requests"]["class"]
                 comp["gate_class_source"] = "request log"
             else:
@@ -553,13 +750,26 @@ def decide(res):
     outcome = {"comparisons": len(comps), "classes": dict(classes), "by_pair": {k: dict(v) for k, v in by_pair.items()},
                "identical_history": ih}
     counts = ", ".join(f"{k} {v}" for k, v in sorted(classes.items()))
+    if not ih and classes.get("undetermined", 0) == len(comps):
+        # the rule's first branch needs evidence that identical histories reproduce; with every comparison
+        # undetermined there is none, so the rule cannot be applied in either direction
+        outcome["determinable"] = 0
+        return outcome, (f"not applicable: all {len(comps)} comparisons are undetermined ({counts}), so there is no "
+                         f"evidence either way that identical request histories reproduce. Read the pairs by hand; "
+                         f"the Stage 1 pilot (stage1_pilot) is then the only determinism evidence.")
     if not ih:
         decision = (f"No pair shows an identical-history divergence ({counts}). Attribute the noise floor to request "
                     f"history under prefix caching: every new run uses --no-enable-prefix-caching, and the 2-cell "
                     f"bit-identical pilot (stage1_pilot) must pass before any campaign.")
         if classes.get("undetermined"):
-            decision += (f" {classes['undetermined']} comparison(s) are undetermined because the memory shown was not "
-                         f"logged.")
+            n_win = sum(1 for c in comps if c["gate_class"] == "undetermined" and c.get("window_problem"))
+            n_mem = classes["undetermined"] - n_win
+            why = []
+            if n_mem:
+                why.append(f"{n_mem} because the memory shown was not logged")
+            if n_win:
+                why.append(f"{n_win} because the ADAP records carry no governance.n_visible")
+            decision += f" {classes['undetermined']} comparison(s) are undetermined ({'; '.join(why)})."
     else:
         decision = (f"{len(ih)} comparison(s) show an identical-history divergence ({', '.join(ih[:4])}"
                     f"{' ...' if len(ih) > 4 else ''}; {counts}): identical histories also diverge. Add a duplicate "
@@ -616,14 +826,27 @@ def markdown(res, stage1):
                                        for r, s in sorted(jobs.items()))]
     flags = res.get("vllm_flags") or {}
     if flags:
-        for job, ls in flags.items():
-            lines.append(f"- vLLM log, job {job}: " + (" / ".join(ls[:2]) if ls else "no flag lines found"))
+        for job, v in list(flags.items())[:6]:
+            if not v["files"]:
+                lines.append(f"- vLLM log, job {job}: no log file with this job id in {res.get('log_dir')}")
+                continue
+            lines.append(f"- vLLM log, job {job}: version {v['version'] or '?'}, enable_prefix_caching="
+                         f"{v['enable_prefix_caching'] or 'not printed'}"
+                         + (f", command line {v['prefix_caching_flag']}" if v["prefix_caching_flag"] else "")
+                         + f" ({', '.join(v['files'][:2])})")
+        if len(flags) > 6:
+            lines.append(f"- ({len(flags) - 6} more jobs in the JSON)")
     else:
         lines.append("vLLM flags: no --logs directory given; compare the jobs' log/run1_refresh_<job>.out by hand.")
     if stage1:
-        lines += ["", f"Stage 1 pilots ({stage1['dir']}): {stage1['decision']}"]
-        for p in stage1["pilots"][:4]:
-            lines.append(f"- {p['pilot']}: bit_identical={p.get('bit_identical')} ({p.get('method', '')})")
+        lines += ["", f"Stage 1 pilot ({stage1['dir']}, rule stage1_pilot): {stage1['decision']}"
+                  + (f" [code {stage1['code']}; {stage1['method']}]" if stage1.get("code") else "")]
+        for p in stage1["pilots"][:6]:
+            lines.append(f"- {p['pilot']}: bit-identical {p.get('bit_identical')}"
+                         + (f"; {p['verdict']}" if p.get("verdict") else ""))
+        for item in stage1.get("problems", [])[:3]:
+            lines.append(f"- note: {item}")
+        lines.append(f"- {stage1['concurrency']}")
     for item in res["missing"][:5]:
         lines.append(f"- missing: {item}")
     return lines
@@ -633,7 +856,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--campaign", required=True)
     parser.add_argument("--out", required=True)
-    parser.add_argument("--stage1", default=None, help="Stage 1 output dir with determinism/*/ pilots")
+    parser.add_argument("--stage1", default=None, help="Stage 1 output dir (run_stage1.sh OUT_ROOT) holding determinism/")
     parser.add_argument("--logs", default=None, help="directory with the jobs' SLURM/vLLM logs")
     args = parser.parse_args(argv)
     res = analyse(args.campaign, args.logs)

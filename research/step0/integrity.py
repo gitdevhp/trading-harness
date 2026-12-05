@@ -5,11 +5,21 @@
 Reads every runK/git_diff_<job>.patch, lists the files and lines it changes,
 and applies the 0.1 rule of research/step0/gates.md: a run whose patch touches
 run code (ace_harness/{agents,memory,governance,autogov_v2,harnesses,
-risk_harness,market,engine_monthly}.py or any ReAct/*.py) is excluded from 2024
-inference; otherwise it is kept, flagged. Also reports, per run: RUN_CONFIG,
-COMMIT, ENV files, the manifests' git_sha / git_dirty / job / host, ReAct
-PROVENANCE commits, price_cache.sha256 against the files on disk, and the
-asset order (canonical or shuffled) with the run-1 label positions.
+risk_harness,market,engine_monthly}.py or any ReAct/*.py file directly in
+ReAct/) is excluded from 2024 inference; otherwise it is kept, flagged. Both
+sides of a diff header are classified, so a rename or copy of a run-code file
+counts as touching run code.
+
+The rule is applied per SLURM job: the manifests' git_dirty is counted per
+env.SLURM_JOB_ID, and a job with dirty manifests but no git_diff_<job>.patch
+makes the run 'unverifiable' (read by hand), even when another job of the run
+saved a harmless patch. ReAct cells record neither a job id nor git_dirty, so
+they are covered only through the run's patches.
+
+Also reports, per run: RUN_CONFIG, COMMIT, ENV files, the manifests' git_sha /
+git_dirty / job / host, ReAct PROVENANCE commits, price_cache.sha256 against
+the files on disk, and the asset order (canonical or shuffled) with the run-1
+label positions.
 
 Writes OUT/0.1_integrity.json and OUT/0.1_integrity.md.
 """
@@ -27,18 +37,86 @@ TITLE = "Run integrity (dirty-tree patches, commits, asset order)"
 RUN_CODE_ACE = ("agents.py", "memory.py", "governance.py", "autogov_v2.py", "harnesses.py", "risk_harness.py",
                 "market.py", "engine_monthly.py")
 MAX_LINES = 40  # changed lines kept per file in the JSON
+_SEVERITY = {"run_code": 2, "other_code": 1, "other": 0}
 
 
 def classify_file(path):
-    """'run_code' (the rule's list), 'other_code' (any other .py) or 'other'."""
-    p = path.replace("\\", "/").lstrip("./")
+    """'run_code' (the rule's list: the eight ace_harness files and any
+    ReAct/*.py file directly in ReAct/), 'other_code' (any other .py) or 'other'."""
+    p = path.replace("\\", "/")
+    while p.startswith("./"):
+        p = p[2:]
     if p.startswith("ace_harness/") and p.count("/") == 1 and p.split("/")[1] in RUN_CODE_ACE:
         return "run_code"
-    if p.startswith("ReAct/") and p.endswith(".py"):
+    if p.startswith("ReAct/") and p.count("/") == 1 and p.endswith(".py"):
         return "run_code"
     if p.endswith(".py"):
         return "other_code"
     return "other"
+
+
+def _strip_prefix(p):
+    p = p.strip()
+    if len(p) >= 2 and p[0] == '"' and p[-1] == '"':
+        p = p[1:-1]
+    return p[2:] if p.startswith(("a/", "b/")) else p
+
+
+def _split_header(rest):
+    """(a path, b path) of the text after 'diff --git '."""
+    rest = rest.strip()
+    if rest.startswith('"'):  # git quotes paths with unusual characters
+        end = rest.find('" ', 1)
+        if end > 0:
+            return _strip_prefix(rest[:end + 1]), _strip_prefix(rest[end + 2:])
+    cuts = [i for i in range(len(rest)) if rest.startswith(" b/", i)]
+    if not cuts:
+        parts = rest.split(" ", 1)
+        return _strip_prefix(parts[0]), _strip_prefix(parts[1]) if len(parts) > 1 else None
+    for i in cuts:  # same path on both sides (the common case), even with ' b/' inside the path
+        a, b = rest[:i], rest[i + 1:]
+        if _strip_prefix(a) == _strip_prefix(b):
+            return _strip_prefix(a), _strip_prefix(b)
+    return _strip_prefix(rest[:cuts[-1]]), _strip_prefix(rest[cuts[-1] + 1:])
+
+
+def parse_patch(patch_path):
+    """{file (new path): {"paths": every path the diff header names (a/ and b/
+    sides, rename/copy from and to, ---/+++), "lines": changed lines}} of a git
+    diff. Lines inside a hunk that start with '---' or '+++' are content."""
+    out, cur, in_header = {}, None, False
+    with open(patch_path, errors="replace") as f:
+        for raw in f:
+            line = raw.rstrip("\n")
+            if line.startswith("diff --git "):
+                a, b = _split_header(line[len("diff --git "):])
+                cur = out.setdefault(b or a, {"paths": [], "lines": []})
+                for p in (a, b):
+                    if p and p not in cur["paths"]:
+                        cur["paths"].append(p)
+                in_header = True
+                continue
+            if cur is None:
+                continue
+            if in_header:
+                p = None
+                if line.startswith(("rename from ", "rename to ", "copy from ", "copy to ")):
+                    p = line.split(" ", 2)[2]
+                elif line.startswith(("--- ", "+++ ")):
+                    p = None if line[4:].strip() == "/dev/null" else _strip_prefix(line[4:])
+                elif line.startswith("@@"):
+                    in_header = False
+                if p and p not in cur["paths"]:
+                    cur["paths"].append(p)
+                continue
+            if line.startswith(("+", "-")):
+                cur["lines"].append(line)
+    return out
+
+
+def classify_paths(paths):
+    """The most severe class over every path of one diff entry."""
+    return max((classify_file(p) for p in paths), key=_SEVERITY.get, default="other")
 
 
 def _sha256(path):
@@ -58,11 +136,18 @@ def audit_patches(run):
     """{job: {path, n_files, files {file: {class, n_changed, lines}}, run_code_touched, other_code_touched}}."""
     out = {}
     for job, path in sorted(run["patches"].items()):
-        files = C.patch_files(path)
+        files = parse_patch(path)
         info = {"path": path, "bytes": os.path.getsize(path), "n_files": len(files), "files": {}}
-        for name, lines in files.items():
-            info["files"][name] = {"class": classify_file(name), "n_changed": len(lines), "lines": lines[:MAX_LINES]}
-        info["run_code_touched"] = sorted(f for f, v in info["files"].items() if v["class"] == "run_code")
+        for name, entry in files.items():
+            lines = entry["lines"]
+            info["files"][name] = {"class": classify_paths(entry["paths"] or [name]), "n_changed": len(lines),
+                                   "lines": lines[:MAX_LINES]}
+            others = [p for p in entry["paths"] if p != name]
+            if others:
+                info["files"][name]["also_named"] = others  # rename / copy source
+        # the run-code paths themselves (for a rename, the run-code side of it)
+        info["run_code_touched"] = sorted({p for name, entry in files.items() for p in (entry["paths"] or [name])
+                                           if classify_file(p) == "run_code"})
         info["other_code_touched"] = sorted(f for f, v in info["files"].items() if v["class"] == "other_code")
         info["other_touched"] = sorted(f for f, v in info["files"].items() if v["class"] == "other")
         out[job] = info
@@ -71,10 +156,12 @@ def audit_patches(run):
 
 def audit_manifests(campaign_dir, run_name):
     """Counts over the run's cells: ace manifests (git_sha, git_dirty, status,
-    job, host, data_hash per universe) and ReAct PROVENANCE commits."""
+    job, host, data_hash per universe), git_dirty per SLURM job (by_job) and
+    ReAct PROVENANCE commits."""
     problems = []
     cells = list_cells_safe(campaign_dir, problems, runs=[run_name])
     sha, dirty, status, jobs, hosts = (collections.Counter() for _ in range(5))
+    by_job = collections.OrderedDict()
     data_hash = collections.defaultdict(set)
     prov = collections.Counter()
     n_ace = n_react = 0
@@ -96,7 +183,13 @@ def audit_manifests(campaign_dir, run_name):
         sha[m.get("git_sha")] += 1
         dirty[str(m.get("git_dirty"))] += 1
         status[m.get("status")] += 1
-        jobs[(m.get("env") or {}).get("SLURM_JOB_ID")] += 1
+        job = (m.get("env") or {}).get("SLURM_JOB_ID")
+        jobs[job] += 1
+        bj = by_job.setdefault(str(job), {"cells": 0, "dirty": 0, "dirty_cells": []})
+        bj["cells"] += 1
+        if m.get("git_dirty") is True:
+            bj["dirty"] += 1
+            bj["dirty_cells"].append(f"{cell.universe}/{cell.sysdir}")
         hosts[m.get("host")] += 1
         if m.get("data_hash"):
             data_hash[cell.universe].add(m["data_hash"])
@@ -104,6 +197,7 @@ def audit_manifests(campaign_dir, run_name):
         "n_ace_cells": n_ace, "n_react_cells": n_react,
         "git_sha": dict(sha), "git_dirty": dict(dirty), "status": dict(status),
         "jobs": {str(k): v for k, v in jobs.items()}, "hosts": {str(k): v for k, v in hosts.items()},
+        "by_job": dict(by_job),
         "provenance_commits": {str(k): v for k, v in prov.items()},
         "data_hash_consistent": {u: len(v) == 1 for u, v in data_hash.items()},
         "problems": problems,
@@ -138,16 +232,40 @@ def _env_summary(text):
     return keep
 
 
+def unpatched_dirty_jobs(patches, manifests):
+    """{job: {dirty, cells, dirty_cells}} for every job whose manifests record
+    git_dirty=true and that has no git_diff_<job>.patch."""
+    return {job: info for job, info in (manifests.get("by_job") or {}).items()
+            if info.get("dirty") and job not in patches}
+
+
+def _jobs_text(unpatched, max_cells=4):
+    parts = []
+    for job, info in unpatched.items():
+        cells = info["dirty_cells"]
+        shown = ", ".join(cells[:max_cells]) + (f" and {len(cells) - max_cells} more" if len(cells) > max_cells else "")
+        parts.append(f"job {job} ({info['dirty']} dirty manifest(s): {shown})")
+    return "; ".join(parts)
+
+
 def run_verdict(run, patches, manifests):
-    """'exclude' | 'keep_flagged' | 'clean' | 'unverifiable' and the reason."""
+    """'exclude' | 'unverifiable' | 'keep_flagged' | 'clean' and the reason.
+    Applied per job: a dirty job without its own patch is not covered by
+    another job's patch."""
     touched = sorted({f for p in patches.values() for f in p["run_code_touched"]})
+    unpatched = unpatched_dirty_jobs(patches, manifests)
     if touched:
-        return "exclude", f"patch touches run code: {', '.join(touched)}"
+        reason = f"patch touches run code: {', '.join(touched)}"
+        if unpatched:
+            reason += f"; also dirty with no saved patch: {_jobs_text(unpatched)}"
+        return "exclude", reason
+    if unpatched:
+        reason = f"git_dirty=true but no git_diff_<job>.patch saved for {_jobs_text(unpatched)}"
+        if patches:
+            reason += f" (the saved patch(es) of job(s) {', '.join(sorted(patches))} touch no run code)"
+        return "unverifiable", reason
     if patches:
         return "keep_flagged", "dirty tree; patches touch no run-code file"
-    if manifests["git_dirty"].get("True"):
-        return "unverifiable", (f"{manifests['git_dirty']['True']} manifest(s) record git_dirty=true "
-                                f"but no git_diff patch was saved")
     return "clean", "no patch; no manifest records a dirty tree"
 
 
@@ -209,10 +327,15 @@ def decide(res):
     verdicts = res["verdicts"]
     if not verdicts:
         return {}, "not applicable: no runK directories found"
-    outcome = {r: {"verdict": v, "run_code_touched": sorted({f for p in res["per_run"][r]["patches"].values()
-                                                             for f in p["run_code_touched"]}),
-                   "files_touched": sorted({f for p in res["per_run"][r]["patches"].values() for f in p["files"]})}
-               for r, (v, _) in verdicts.items()}
+    outcome = {}
+    for r, (v, _) in verdicts.items():
+        pr = res["per_run"][r]
+        outcome[r] = {"verdict": v,
+                      "run_code_touched": sorted({f for p in pr["patches"].values() for f in p["run_code_touched"]}),
+                      "files_touched": sorted({f for p in pr["patches"].values() for f in p["files"]})}
+        unpatched = unpatched_dirty_jobs(pr["patches"], pr["manifests"])
+        if unpatched:
+            outcome[r]["dirty_jobs_without_patch"] = {j: i["dirty"] for j, i in unpatched.items()}
     parts = []
     excluded = [r for r, (v, _) in verdicts.items() if v == "exclude"]
     kept = [r for r, (v, _) in verdicts.items() if v == "keep_flagged"]
@@ -229,9 +352,18 @@ def decide(res):
             text += f", and show the {', '.join(others)} results alongside"
         parts.append(text)
     if unver:
-        parts.append(f"Rule cannot be applied to {', '.join(unver)} (dirty manifests, no patch): read by hand")
+        parts.append("Rule cannot be applied to " + "; ".join(
+            f"{r} ({_jobs_text(unpatched_dirty_jobs(res['per_run'][r]['patches'], res['per_run'][r]['manifests']))}"
+            f", no patch saved)" for r in unver) + ": read by hand before use")
     if clean and not (excluded or kept or unver):
         parts.append("No run has a dirty-tree patch: keep every run")
+    for r in kept + unver:  # gates.md: every other file a patch touches is read by hand
+        pr = res["per_run"][r]
+        code = sorted({f for p in pr["patches"].values() for f in p["other_code_touched"]})
+        rest = sorted({f for p in pr["patches"].values() for f in p["other_touched"]})
+        if code or rest:
+            parts.append(f"{r}'s patches also touch, to read by hand: "
+                         + ", ".join([f"{f} (code)" for f in code] + rest))
     return outcome, "; ".join(parts) + "."
 
 
@@ -254,7 +386,15 @@ def markdown(res):
             lines.append(f"Patch {r}/git_diff_{job}.patch ({pinfo['n_files']} file(s)):")
             for name, f in list(pinfo["files"].items())[:6]:
                 shown = "; ".join(f["lines"][:4]) + (" ..." if f["n_changed"] > 4 else "")
-                lines.append(f"- `{name}` [{f['class']}], {f['n_changed']} changed line(s): `{shown}`")
+                also = f" (also named: {', '.join(f['also_named'])})" if f.get("also_named") else ""
+                lines.append(f"- `{name}`{also} [{f['class']}], {f['n_changed']} changed line(s): `{shown}`")
+        pr = res["per_run"][r]
+        jobs = pr["manifests"].get("by_job") or {}
+        if len(jobs) > 1 or any(v["dirty"] for v in jobs.values()):
+            lines.append(f"{r} manifests by job: " + ", ".join(
+                f"{j}: {v['dirty']}/{v['cells']} dirty" + (" (patch saved)" if j in pr["patches"] else
+                                                           " (NO patch)" if v["dirty"] else "")
+                for j, v in jobs.items()))
     lines.append("")
     rows = []
     for r in res["runs"]:

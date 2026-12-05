@@ -8,8 +8,20 @@ return (after the fee on the turnover from the logged pre-trade weights):
     presence = r(placebo) - r(none)    having memory-shaped text in the prompt
     content  = r(real) - r(placebo)    what the text says, at matched length
     total    = r(real) - r(none)
-Decision sets:
-  * memory decisions: the real snapshot holds at least one bullet (decision 2 on);
+Decision sets (fixed before any shadow output exists):
+  * primary (the specified contrast): decisions whose real snapshot holds at
+    least one bullet (decision 2 on) and whose placebo is the specified one:
+    the snapshot of the next universe in the rotation (donor_rank 1) at the
+    same date, cut at a bullet boundary to at most the real length (rule
+    same_date, length_ok). The pooled, per-universe and per-run blocks use it;
+  * sensitivity "every placebo": every decision with memory bullets and all
+    three variants, including placebos from a later donor in the rotation
+    (donor_rank > 1) and over-length placebos (rule over_length: no donor
+    bullet fits, so the first donor's first bullet is used, longer than the
+    real snapshot). These are construction deviations from the specified
+    placebo, reported here and never pooled into the primary block;
+  * sensitivity "reproduced": the primary set where the real variant
+    reproduced the logged pre_harness exactly;
   * first decision: the real snapshot is the empty-memory line, so the placebo
     is the same line, content is 0 by construction and presence = total =
     r(empty-memory line) - r(none). This is every cell's first decision; a later
@@ -22,9 +34,13 @@ falls in the same month, so its clusters are universes; the output says so.
 Also reported: how often the real variant reproduced the logged pre_harness
 exactly, its L1 distance, request and reply matches against the memlog cell's
 own request log, r(real) - r(logged executed) (the same prompt asked twice: a
-measure of serving noise), and how the placebos were built. Sensitivity: the
-same split on decisions whose placebo met the length rule and on decisions
-whose real variant reproduced the log.
+measure of serving noise), how the placebos were built, per cell how many
+decisions have all three variants and how many are in the primary set, and
+the serving setting each shadows session recorded (manifest.json).
+
+A rows file may end in one unfinished line (a run killed while writing; the
+shadows drop it on resume); an unparseable line anywhere else stops the
+analysis.
 
 Writes SHADOWS_DIR/analysis.json and SHADOWS_DIR/analysis.md. Exploratory: no
 decision rule depends on these numbers, and nothing here selects a method.
@@ -47,18 +63,25 @@ SEED_DEFAULT = 0
 MIN_CLUSTERS = 4  # fewer clusters: mean and sd only (a wild bootstrap on 2-3 clusters is not informative)
 
 
-def load_rows(shadow_dir):
+def load_rows(shadow_dir, dropped=None):
+    """Every row of SHADOWS_DIR/<run>/<universe>.jsonl. An unparseable last
+    line (a run killed while writing) is skipped and its file appended to
+    `dropped` when given; an unparseable line anywhere else raises."""
     rows = []
     for path in sorted(glob.glob(os.path.join(shadow_dir, "*", "*.jsonl"))):
         if path.endswith("_requests.jsonl"):
             continue
         with open(path, encoding="utf-8") as f:
-            for line in f:
-                if line.strip():
-                    try:
-                        rows.append(json.loads(line))
-                    except json.JSONDecodeError:
-                        pass  # an unfinished last line; shadows.py drops it on resume
+            lines = [ln for ln in f.read().split("\n") if ln.strip()]
+        for k, line in enumerate(lines):
+            try:
+                rows.append(json.loads(line))
+            except json.JSONDecodeError:
+                if k != len(lines) - 1:
+                    raise ValueError(f"{path}: line {k + 1} of {len(lines)} is not JSON (only an unfinished last "
+                                     f"line is tolerated)")
+                if dropped is not None:
+                    dropped.append(path)
     return rows
 
 
@@ -90,13 +113,49 @@ def effects(decisions):
                     "presence": r["placebo"] - r["none"], "content": r["real"] - r["placebo"],
                     "total": r["real"] - r["none"], "r_none": r["none"], "r_real": r["real"],
                     "r_placebo": r["placebo"], "length_ok": bool(placebo.get("length_ok")),
-                    "placebo_rule": placebo.get("rule"), "reproduced": bool(real.get("reproduces_pre_harness"))})
+                    "placebo_rule": placebo.get("rule"), "donor_rank": placebo.get("donor_rank"),
+                    "specified": is_specified(placebo),
+                    "reproduced": bool(real.get("reproduces_pre_harness"))})
     return out
 
 
+def is_specified(placebo):
+    """The placebo the Stage 1 brief specifies: the next universe in the
+    rotation (donor_rank 1), same date, cut to at most the real length."""
+    return (placebo.get("rule") == "same_date" and placebo.get("donor_rank") == 1
+            and placebo.get("length_ok") is True)
+
+
+def by_cell(decisions, effs):
+    """[{run, universe, decisions, complete, primary, first, other}] per cell:
+    decisions seen, with all three variants, in the primary set, first
+    decisions, and memory decisions outside the primary set."""
+    cells = collections.OrderedDict()
+    for (run, uni, _date) in decisions:
+        cells.setdefault((run, uni), {"run": run, "universe": uni, "decisions": 0, "complete": 0, "primary": 0,
+                                      "first": 0, "other": 0})["decisions"] += 1
+    for e in effs:
+        c = cells[(e["run"], e["universe"])]
+        c["complete"] += 1
+        if e["first"]:
+            c["first"] += 1
+        elif e["specified"]:
+            c["primary"] += 1
+        else:
+            c["other"] += 1
+    return list(cells.values())
+
+
 def summarize(values, clusters, B=B_DEFAULT, seed=SEED_DEFAULT, cluster_name="month"):
-    y = np.asarray(values, dtype=float)
-    out = {"n": int(len(y)), "mean": float(y.mean()) if len(y) else None,
+    """A non-finite value (None or NaN: a variant without a return) is dropped
+    and counted in n_dropped_nonfinite; research.common.stats refuses them."""
+    y = np.asarray([np.nan if v is None else v for v in values], dtype=float)
+    clusters = list(clusters)
+    keep = np.isfinite(y)
+    n_dropped = int((~keep).sum())
+    y = y[keep]
+    clusters = [c for c, k in zip(clusters, keep) if k]
+    out = {"n": int(len(y)), "n_dropped_nonfinite": n_dropped, "mean": float(y.mean()) if len(y) else None,
            "sd": float(y.std(ddof=1)) if len(y) > 1 else None, "n_clusters": len(set(clusters)),
            "n_positive": int((y > 0).sum()), "n_negative": int((y < 0).sum()),
            "clusters": cluster_name, "se": None, "t": None, "p_two": None, "ci95": None, "note": None}
@@ -169,32 +228,56 @@ def placebo_stats(decisions):
 
 def analyse(shadow_dir, B=B_DEFAULT, seed=SEED_DEFAULT):
     shadow_dir = os.path.abspath(shadow_dir)
-    rows = load_rows(shadow_dir)
+    dropped = []
+    rows = load_rows(shadow_dir, dropped)
     decs = by_decision(rows)
     effs = effects(decs)
     mem = [e for e in effs if not e["first"]]
+    prim = [e for e in mem if e["specified"]]
     first = [e for e in effs if e["first"]]
+    outside = collections.Counter()
+    for e in mem:
+        if not e["specified"]:
+            outside["over_length" if e["placebo_rule"] == "over_length" else
+                    ("later donor (donor_rank > 1)" if (e["donor_rank"] or 0) > 1 else str(e["placebo_rule"]))] += 1
+    for v in decs.values():  # memory decisions without a placebo (no complete triple)
+        real, plc = v.get("real") or {}, (v.get("placebo") or {}).get("placebo") or {}
+        if real.get("n_bullets") and plc.get("rule") in ("unavailable", "no_real_snapshot"):
+            outside[f"placebo {plc['rule']}"] += 1
+    serving = []
+    man_path = os.path.join(shadow_dir, "manifest.json")
+    if os.path.exists(man_path):
+        with open(man_path) as f:
+            for sess in json.load(f).get("sessions", []):
+                sv = sess.get("serving") or {"prefix_caching": None, "vllm_log_prefix_caching": None}
+                if sv not in serving:
+                    serving.append(sv)
     out = {
         "label": "EXPLORATORY (Stage 1). No decision rule depends on these numbers.",
         "dir": shadow_dir, "B": B, "seed": seed, "units": "percentage points of one-month net return",
+        "serving": serving,
         "n_rows": len(rows), "n_decisions": len(decs), "n_complete": len(effs),
-        "n_memory_decisions": len(mem), "n_first_decisions": len(first),
+        "n_memory_decisions": len(mem), "n_primary_decisions": len(prim), "n_first_decisions": len(first),
+        "outside_primary": dict(outside), "dropped_last_lines": dropped,
+        "primary_set": ("decisions with memory bullets whose placebo is the specified one: next universe in the "
+                        "rotation (donor_rank 1), same date, cut at a bullet boundary to at most the real length"),
         "runs": sorted({e["run"] for e in effs}), "universes": sorted({e["universe"] for e in effs}),
-        "pooled": split(mem, B, seed),
-        "by_universe": {u: split([e for e in mem if e["universe"] == u], B, seed)
-                        for u in sorted({e["universe"] for e in mem})},
-        "by_run": {r: split([e for e in mem if e["run"] == r], B, seed) for r in sorted({e["run"] for e in mem})},
+        "by_cell": by_cell(decs, effs),
+        "pooled": split(prim, B, seed),
+        "by_universe": {u: split([e for e in prim if e["universe"] == u], B, seed)
+                        for u in sorted({e["universe"] for e in prim})},
+        "by_run": {r: split([e for e in prim if e["run"] == r], B, seed) for r in sorted({e["run"] for e in prim})},
         "first_decision": {"total": summarize([e["total"] for e in first], [e["universe"] for e in first], B, seed,
                                               "universe"),
                            "content_max_abs": max((abs(e["content"]) for e in first), default=None),
                            "n_not_first_task": sum(1 for e in first if e.get("task_idx") not in (0, None)),
                            "note": "content is 0 by construction (the placebo is the same empty-memory line); "
                                    "clusters are universes because every first decision is in the same month"},
-        "sensitivity": {"length_ok": split([e for e in mem if e["length_ok"]], B, seed),
-                        "reproduced": split([e for e in mem if e["reproduced"]], B, seed)},
+        "sensitivity": {"every_placebo": split(mem, B, seed),
+                        "reproduced": split([e for e in prim if e["reproduced"]], B, seed)},
         "reproduction": reproduction(decs),
         "placebo": placebo_stats(decs),
-        "variant_means_pp": {k: (float(np.mean([e[f"r_{k}"] for e in mem])) if mem else None) for k in VARIANTS},
+        "variant_means_pp": {k: (float(np.mean([e[f"r_{k}"] for e in prim])) if prim else None) for k in VARIANTS},
     }
     return out
 
@@ -230,16 +313,26 @@ def to_markdown(res):
              f"content = r(real) - r(placebo), total = r(real) - r(none). Month-clustered wild bootstrap "
              f"(Webb weights, B = {res['B']}, seed {res['seed']}).", "",
              f"Rows {res['n_rows']}; decisions {res['n_decisions']}; with all three variants {res['n_complete']} "
-             f"({res['n_memory_decisions']} with memory bullets, {res['n_first_decisions']} first decisions). "
+             f"({res['n_memory_decisions']} with memory bullets, of which {res['n_primary_decisions']} in the "
+             f"primary set; {res['n_first_decisions']} first decisions). "
              f"Runs: {', '.join(res['runs'])}. Universes: {', '.join(res['universes'])}.", "",
-             "## Pooled over runs and universes (decisions with memory bullets)", "", head, sep]
+             f"Primary set: {res['primary_set']}. Decisions with memory bullets outside it (construction "
+             f"deviations from the specified placebo; they enter only the 'every placebo' sensitivity row): "
+             + (", ".join(f"{k} {v}" for k, v in sorted(res['outside_primary'].items())) or "none") + ".", ""]
+    sv = "; ".join(f"prefix caching {x.get('prefix_caching') or 'not recorded'} (vLLM log enable_prefix_caching "
+                   f"{x.get('vllm_log_prefix_caching') or 'not recorded'})" for x in res["serving"]) or "not recorded"
+    lines += [f"Serving (shadows manifest.json): {sv}.", ""]
+    if res["dropped_last_lines"]:
+        lines += [f"Unfinished last line skipped in: {', '.join(res['dropped_last_lines'])}.", ""]
+    lines += ["## Pooled over runs and universes (primary set)", "", head, sep]
     lines += _effect_rows("pooled", res["pooled"])
     vm = res["variant_means_pp"]
-    lines += ["", f"Mean one-month net return by variant (pp): none {_f(vm['none'])}, real {_f(vm['real'])}, "
-                  f"placebo {_f(vm['placebo'])}.", "", "## Per universe", "", head, sep]
+    lines += ["", f"Mean one-month net return by variant, primary set (pp): none {_f(vm['none'])}, "
+                  f"real {_f(vm['real'])}, placebo {_f(vm['placebo'])}.", "", "## Per universe (primary set)", "",
+              head, sep]
     for u, block in res["by_universe"].items():
         lines += _effect_rows(u, block)
-    lines += ["", "## Per run", "", head, sep]
+    lines += ["", "## Per run (primary set)", "", head, sep]
     for r, block in res["by_run"].items():
         lines += _effect_rows(r, block)
     fd = res["first_decision"]
@@ -255,8 +348,9 @@ def to_markdown(res):
               f"{_ci(s['ci95'])} | "
               f"{s['note'] or ''} |", "",
               "## Sensitivity", "", head, sep]
-    lines += _effect_rows("placebo length rule met", res["sensitivity"]["length_ok"])
-    lines += _effect_rows("real variant reproduced the log", res["sensitivity"]["reproduced"])
+    lines += _effect_rows("every placebo (later donors and over-length included)",
+                          res["sensitivity"]["every_placebo"])
+    lines += _effect_rows("primary set, real variant reproduced the log", res["sensitivity"]["reproduced"])
     rp = res["reproduction"]
     g = rp["real_minus_logged_pp"]
 
@@ -283,8 +377,14 @@ def to_markdown(res):
               f"Donor rank (1 = next universe in the rotation): "
               f"{', '.join(f'{k}: {v}' for k, v in pb['donor_rank'].items()) or 'none'}. "
               f"Placebo length / real length: mean {_f(lr['mean'])}, min {_f(lr['min'])}, max {_f(lr['max'])} "
-              f"(n {lr['n']}).", ""]
-    return "\n".join(lines)
+              f"(n {lr['n']}).", "",
+              "## Decisions per cell", "",
+              "| run | universe | decisions | all three variants | primary set | first decision | "
+              "memory, outside the primary set | without all three variants |", "|---|---|---|---|---|---|---|---|"]
+    for c in res["by_cell"]:
+        lines.append(f"| {c['run']} | {c['universe']} | {c['decisions']} | {c['complete']} | {c['primary']} | "
+                     f"{c['first']} | {c['other']} | {c['decisions'] - c['complete']} |")
+    return "\n".join(lines) + "\n"
 
 
 def write(res, shadow_dir):
@@ -306,7 +406,8 @@ def main(argv=None):
     res = analyse(args.dir, B=args.boot, seed=args.seed)
     js, md = write(res, os.path.abspath(args.dir))
     pooled = res["pooled"]
-    print(f"[analyze_shadows] {res['n_memory_decisions']} memory decisions: "
+    print(f"[analyze_shadows] {res['n_primary_decisions']} of {res['n_memory_decisions']} memory decisions in "
+          f"the primary set: "
           + ", ".join(f"{k} {_f(pooled[k]['mean'])} pp" for k in EFFECTS) + f" -> {md}")
     return res
 

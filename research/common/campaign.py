@@ -208,11 +208,24 @@ class Cell:
     price_source, tickers (from the run's ASSET_ORDER; None if absent),
     files {name: path or None}. ace file names: results, decisions, manifest,
     tokens, playbook, evidence, requests, riskparams. react: results_raw,
-    provenance. stem: the ace output stem (path without _results.json)."""
+    provenance. stem: the ace output stem (path without _results.json).
 
-    def __init__(self, campaign_dir, run, universe, sysdir, tickers=None, tag=None):
+    Choosing the ace output stem: tag= names one full stem (for example
+    "monthly_memory_only_convictionriskharness_lag1"; meant for a single
+    sysdir, raises FileNotFoundError when that results file is absent).
+    tag_suffix= appends to each cell's default stem
+    f"monthly_{system}_convictionriskharness{tag_suffix}" (for example "_lag1"
+    across every ace sysdir; an absent file leaves the cell incomplete). With
+    neither, a single results file is used, else the default stem. A cell
+    with no results file yet (running or crashed) still gets its stem from
+    its *_manifest.json, so the manifest and partial decisions.jsonl stay
+    readable; such a cell is not complete."""
+
+    def __init__(self, campaign_dir, run, universe, sysdir, tickers=None, tag=None, tag_suffix=None):
         if sysdir not in SYSDIRS:
             raise ValueError(f"unknown sysdir {sysdir!r}; known: {sorted(SYSDIRS)}")
+        if tag is not None and tag_suffix is not None:
+            raise ValueError("pass tag= or tag_suffix=, not both")
         spec = SYSDIRS[sysdir]
         self.campaign_dir = os.path.abspath(campaign_dir)
         self.run, self.universe, self.sysdir = run, universe, sysdir
@@ -221,9 +234,13 @@ class Cell:
         self.price_source = price_source(sysdir)
         self.tickers = list(tickers) if tickers is not None else None
         self.stem = None
-        self.files = self._find_files(tag)
+        self.files = self._find_files(tag, tag_suffix)
 
-    def _find_files(self, tag):
+    def default_stem(self, tag_suffix=""):
+        """Path of the campaign's ace output stem for this cell (+ tag_suffix)."""
+        return os.path.join(self.path, f"monthly_{self.system}{ACE_TAG_SUFFIX}{tag_suffix or ''}")
+
+    def _find_files(self, tag, tag_suffix=None):
         if self.kind == "react":
             cands = sorted(glob.glob(os.path.join(self.path, "*_results_raw.json")))
             preferred = os.path.join(self.path, f"{self.sysdir}_results_raw.json")
@@ -233,25 +250,35 @@ class Cell:
             prov = os.path.join(self.path, "PROVENANCE")
             return {"results_raw": raw, "provenance": prov if os.path.exists(prov) else None}
 
-        cands = sorted(p for p in glob.glob(os.path.join(self.path, "*_results.json")) if ".stale." not in p)
-        default = os.path.join(self.path, f"monthly_{self.system}{ACE_TAG_SUFFIX}_results.json")
+        def stems(suffix):
+            return sorted(p[:-len(suffix)] for p in glob.glob(os.path.join(self.path, "*" + suffix))
+                          if ".stale." not in p)
+
+        cands = stems("_results.json")
+        default = self.default_stem()
         if tag is not None:
-            chosen = os.path.join(self.path, f"{tag}_results.json")
+            chosen = os.path.join(self.path, tag)
             if chosen not in cands:
-                raise FileNotFoundError(f"{chosen} not found; results files here: {cands}")
+                raise FileNotFoundError(f"{chosen}_results.json not found; results files here: "
+                                        f"{[c + '_results.json' for c in cands]}")
+        elif tag_suffix is not None:
+            chosen = self.default_stem(tag_suffix)
         elif len(cands) == 1:
             chosen = cands[0]
         elif default in cands:
             chosen = default
         elif not cands:
-            chosen = None
+            # running or crashed: no results yet, but the manifest names the stem
+            mans = stems("_manifest.json")
+            chosen = mans[0] if len(mans) == 1 else (default if default in mans else None)
         else:
-            raise ValueError(f"{self.path}: {len(cands)} results files, pass tag= to choose: {cands}")
+            raise ValueError(f"{self.path}: {len(cands)} results files, pass tag= or tag_suffix= to choose: "
+                             f"{[c + '_results.json' for c in cands]}")
         out = dict.fromkeys(("results", "decisions", "manifest", "tokens", "playbook", "evidence", "requests",
                              "riskparams"))
         if chosen is None:
             return out
-        self.stem = chosen[:-len("_results.json")]
+        self.stem = chosen
         suffixes = {"results": "_results.json", "decisions": "_decisions.jsonl", "manifest": "_manifest.json",
                     "tokens": "_tokens.json", "playbook": "_playbook.txt", "evidence": "_evidence.json",
                     "requests": "_requests.jsonl", "riskparams": "_riskparams.json"}
@@ -264,23 +291,52 @@ class Cell:
     def key(self):
         return (self.run, self.universe, self.sysdir)
 
+    def missing(self):
+        """Why the cell is not complete ([] when it is). The campaign driver's
+        cell_done rule: ReAct cells need results_raw.json and PROVENANCE; ace
+        cells need results.json and a manifest with status "complete"."""
+        if self.kind == "react":
+            return [f"no {k}" for k in ("results_raw", "provenance") if self.files[k] is None]
+        out = [f"no {k}" for k in ("results", "manifest") if self.files[k] is None]
+        if self.files["manifest"]:
+            with open(self.files["manifest"]) as f:
+                status = json.load(f).get("status")
+            if status != "complete":
+                out.append(f"manifest status {status!r}")
+        return out
+
     @property
     def complete(self):
-        """Results present (and, for ace cells, a manifest with status complete)."""
-        if self.kind == "react":
-            return self.files["results_raw"] is not None
-        if not self.files["results"] or not self.files["manifest"]:
-            return False
-        with open(self.files["manifest"]) as f:
-            return json.load(f).get("status") == "complete"
+        """True when missing() is empty: ReAct results_raw.json and PROVENANCE;
+        ace results.json and a manifest with status complete (both exactly as
+        the driver's cell_done decides whether to rerun a cell)."""
+        return not self.missing()
 
-    def anon_map(self):
-        """{ticker: ASSET_X} by position in self.tickers (the label scheme of
-        every script); for ace cells prefer the manifest's own anon_map."""
-        if self.tickers is None:
-            raise ValueError(f"{self.path}: no ASSET_ORDER tickers for this cell")
-        u = MarketUniverse(self.tickers)
-        return dict(u.anon_map)
+    def require_complete(self):
+        """Raise ValueError naming the cell and what is missing unless complete."""
+        why = self.missing()
+        if why:
+            raise ValueError(f"{self.run}/{self.universe}/{self.sysdir}: incomplete cell ({'; '.join(why)}) "
+                             f"at {self.path}")
+
+    def anon_map(self, loaded=None):
+        """{ticker: ASSET_X} by position in self.tickers, the run's ASSET_ORDER
+        (the label scheme of every script). Without ASSET_ORDER tickers it
+        falls back to the cell's own record: the ace manifest's anon_map or the
+        ReAct summary's universe. It never reconciles the two; use
+        universe_for_cell / check_anon_map / check_react_universe for that."""
+        if self.tickers is not None:
+            return dict(MarketUniverse(self.tickers).anon_map)
+        loaded = loaded or self.load()
+        if self.kind == "ace":
+            amap = (loaded.get("manifest") or {}).get("anon_map")
+            if amap:
+                return {str(k).upper(): v for k, v in amap.items()}
+        else:
+            uni = (loaded.get("summary") or {}).get("universe")
+            if uni:
+                return dict(MarketUniverse(uni).anon_map)
+        raise ValueError(f"{self.path}: no ASSET_ORDER tickers and no ticker list in the cell's own files")
 
     def load(self):
         return load_ace_cell(self) if self.kind == "ace" else load_react_cell(self)
@@ -289,11 +345,15 @@ class Cell:
         return f"Cell({self.run}/{self.universe}/{self.sysdir}, {self.kind})"
 
 
-def list_cells(campaign_dir, runs=None, universes=None, sysdirs=None, tag=None):
+def list_cells(campaign_dir, runs=None, universes=None, sysdirs=None, tag=None, tag_suffix=None):
     """Every existing campaign_dir/<run>/<universe>/<sysdir> with a known sysdir,
     as Cell objects sorted by run, universe order, sysdir order. Universes are
     the directories present in each run; tickers come from that run's
-    ASSET_ORDER. Unknown sysdir directories are ignored."""
+    ASSET_ORDER. Unknown sysdir directories are ignored.
+    tag: one full ace output stem, for a single sysdir (see Cell).
+    tag_suffix: e.g. "_lag1", resolved per cell to its own default stem plus
+    the suffix, so tagged variants of every ace sysdir can be listed at once
+    (ReAct cells ignore it)."""
     cells = []
     sys_order = list(SYSDIRS)
     for run in list_runs(campaign_dir):
@@ -311,7 +371,8 @@ def list_cells(campaign_dir, runs=None, universes=None, sysdirs=None, tag=None):
             for sysdir in sorted(subs, key=sys_order.index):
                 if sysdirs is not None and sysdir not in sysdirs:
                     continue
-                cells.append(Cell(campaign_dir, run, uni, sysdir, tickers=order.get(uni), tag=tag))
+                cells.append(Cell(campaign_dir, run, uni, sysdir, tickers=order.get(uni), tag=tag,
+                                  tag_suffix=tag_suffix))
     return cells
 
 
@@ -428,11 +489,23 @@ def _supports_info_lag():
         return False
 
 
+def tz_naive(frame):
+    """frame with a tz-naive DatetimeIndex (local wall times kept, as
+    ace_harness.market._clean_download does); the same object when already
+    naive. The qwen_port and noharness cleaners keep the time zone that
+    yfinance's Ticker.history fallback returns."""
+    if getattr(frame.index, "tz", None) is None:
+        return frame
+    out = frame.copy()
+    out.index = out.index.tz_localize(None)
+    return out
+
+
 def make_universe(tickers_in_order, frames, info_lag=0):
     """MarketUniverse over these tickers (labels by position, as every script
-    assigns them) with data_cache filled from frames {ticker: DataFrame}.
-    info_lag is passed to MarketUniverse when it accepts it, otherwise set as
-    an attribute."""
+    assigns them) with data_cache filled from frames {ticker: DataFrame}
+    (a tz-aware index is made tz-naive, see tz_naive). info_lag is passed to
+    MarketUniverse when it accepts it, otherwise set as an attribute."""
     info_lag = int(info_lag or 0)
     if _supports_info_lag():
         u = MarketUniverse(list(tickers_in_order), info_lag=info_lag)
@@ -445,7 +518,7 @@ def make_universe(tickers_in_order, frames, info_lag=0):
     if missing:
         raise KeyError(f"no frame for {missing}")
     for t in u.raw_universe:
-        u.data_cache[u.anon_map[t]] = upper[t]
+        u.data_cache[u.anon_map[t]] = tz_naive(upper[t])
     return u
 
 
@@ -469,21 +542,45 @@ def check_anon_map(universe, manifest):
     return True
 
 
+def check_react_universe(cell, summary):
+    """ReAct counterpart of check_anon_map: raise ValueError unless the
+    ticker order the script recorded (results_raw summary["universe"], the
+    order it labelled the assets in) equals the run's ASSET_ORDER line. Passes
+    when either side is absent."""
+    su = [str(t).upper() for t in ((summary or {}).get("universe") or [])]
+    mine = [str(t).upper() for t in (cell.tickers or [])]
+    if su and mine and su != mine:
+        raise ValueError(f"anon map mismatch: {cell.run}/{cell.universe}/{cell.sysdir} results_raw universe {su} "
+                         f"!= ASSET_ORDER {mine}")
+    return True
+
+
+def _cell_tickers(cell, loaded):
+    """The cell's ticker order: ASSET_ORDER, else its own record."""
+    if cell.tickers:
+        return list(cell.tickers)
+    if cell.kind == "ace":
+        return list((loaded.get("manifest") or {}).get("tickers") or [])
+    return list((loaded.get("summary") or {}).get("universe") or [])
+
+
 def universe_for_cell(cell, cache_dir=None, info_lag=None, loaded=None):
     """MarketUniverse for a cell from the campaign's price_cache, under the
     cell's own price source and window. ace cells are checked against their
-    manifest (check_anon_map) and default to the manifest's info_lag."""
+    manifest (check_anon_map) and default to the manifest's info_lag; ReAct
+    cells against their results_raw universe (check_react_universe)."""
     loaded = loaded or cell.load()
     cache_dir = cache_dir or os.path.join(cell.campaign_dir, "price_cache")
     start, end = cell_window(cell, loaded)
-    tickers = cell.tickers
+    tickers = _cell_tickers(cell, loaded)
+    if not tickers:
+        raise ValueError(f"{cell.path}: no tickers in ASSET_ORDER or in the cell's own files")
     if cell.kind == "ace":
         man = loaded.get("manifest") or {}
-        tickers = tickers or man.get("tickers")
         if info_lag is None:
             info_lag = int(man.get("info_lag") or (man.get("args") or {}).get("info_lag") or 0)
-    elif tickers is None:
-        tickers = (loaded.get("summary") or {}).get("universe")
+    else:
+        check_react_universe(cell, loaded.get("summary"))
     frames = load_frames(cache_dir, tickers, cell.price_source, start, end)
     u = make_universe(tickers, frames, info_lag=info_lag or 0)
     if cell.kind == "ace" and loaded.get("manifest"):
@@ -622,7 +719,7 @@ def close_matrix(universe, start="2024-01-01", end="2024-12-31", days=None):
     idx = pd.DatetimeIndex(pd.to_datetime(days))
     cols = {}
     for a in universe.anon_universe:
-        s = universe.data_cache[a]["Close"]
+        s = tz_naive(universe.data_cache[a])["Close"]
         s = s[~s.index.duplicated(keep="last")]
         cols[a] = s.reindex(idx).to_numpy(dtype=float)
     df = pd.DataFrame(cols, index=days)
@@ -644,7 +741,7 @@ def close_matrix_from_daily(records, anon_map, assets=None):
     return pd.DataFrame(rows, index=days, columns=assets)
 
 
-def simulate_nav(closes, targets, initial_capital=1_000_000.0, fee=FEE_RATE, normalize=None):
+def simulate_nav(closes, targets, initial_capital=1_000_000.0, fee=FEE_RATE, normalize=None, universe=None):
     """engine_monthly's accounting on a closes matrix (rows = trading days,
     columns = labels in universe order): equal weight at the first close,
     rebalance on each decision day (decision_dates_from_days) at that close,
@@ -652,16 +749,32 @@ def simulate_nav(closes, targets, initial_capital=1_000_000.0, fee=FEE_RATE, nor
 
     targets: {date: target_pct} for every decision date, or a callable
     targets(date, state) -> target_pct where state has portfolio_value,
-    allocations_pct (labels + CASH), cash, cash_pct (the engine's state).
+    allocations_pct (labels + CASH), cash, cash_pct.
+    universe: optional MarketUniverse the closes come from. It decides what a
+    callable sees, exactly as engine_monthly does:
+      * universe None, or universe.info_lag == 0: state is valued at day t's
+        close (the engine's state at lag 0);
+      * universe.info_lag > 0: state is valued at the info date's closes
+        (engine_monthly._info_portfolio_state: holdings x info-date close,
+        cash unchanged), so the policy never sees the close it trades at.
+    Execution, fees and NAV always use day t's close. Without universe a
+    callable must not be used for a lagged (info_lag > 0) simulation: its state
+    would contain day t's close, which is look-ahead.
     normalize: optional callable(target) -> target applied before execution
     (e.g. the ReAct scripts' react_normalize).
 
     Returns {"dates", "nav" (end of day, after any trade), "decisions": [{date,
-    pre_value, pre_weights, target, turnover, fee, exec_value}]}."""
+    pre_value, pre_weights, target, turnover, fee, exec_value}]}; pre_value and
+    pre_weights are always at day t's close (as decisions.jsonl records them)."""
     assets = list(closes.columns)
     days = list(closes.index)
     px = closes.to_numpy(dtype=float).tolist()
     n = len(assets)
+    info_lag = int(getattr(universe, "info_lag", 0) or 0) if universe is not None else 0
+    if universe is not None and list(universe.anon_universe) != assets:
+        raise ValueError(f"closes columns {assets} != universe labels {list(universe.anon_universe)}")
+    if info_lag and callable(targets):
+        from ace_harness.engine_monthly import _info_portfolio_state
     first = px[0]
     cash = 0.0
     holdings = [(initial_capital / n) / first[i] for i in range(n)]
@@ -678,7 +791,11 @@ def simulate_nav(closes, targets, initial_capital=1_000_000.0, fee=FEE_RATE, nor
             pre = {a: (holdings[i] * p[i] / value * 100.0 if value > 0 else 0.0) for i, a in enumerate(assets)}
             pre["CASH"] = cash / value * 100.0 if value > 0 else 0.0
             if callable(targets):
-                state = {"cash": cash, "cash_pct": pre["CASH"], "portfolio_value": value, "allocations_pct": pre}
+                if info_lag:
+                    state = _info_portfolio_state(universe, d, dict(zip(assets, holdings)), cash)
+                else:
+                    state = {"cash": cash, "cash_pct": pre["CASH"], "portfolio_value": value,
+                             "allocations_pct": dict(pre)}
                 target = targets(d, state)
             else:
                 target = targets[d]
@@ -723,11 +840,17 @@ def replay_nav(cell, prices="files", universe=None, tol=1e-6, check=False):
     rebalances' portfolio_value_before and daily_nav portfolio_value.
     Returns {"cell", "ok", "n_days", "n_decisions", "dates_match",
     "max_rel_err_decisions", "max_rel_err_end", "max_rel_err_days", "sim"};
-    check=True raises AssertionError when not ok."""
+    check=True raises AssertionError when not ok. An incomplete cell (see
+    Cell.missing) raises ValueError naming the cell; ReAct cells whose
+    results_raw universe differs from ASSET_ORDER raise ValueError
+    (check_react_universe)."""
+    cell.require_complete()
     loaded = cell.load()
     if cell.kind == "ace":
+        if not loaded["decisions"]:
+            raise ValueError(f"{cell.run}/{cell.universe}/{cell.sysdir}: no decisions.jsonl records at {cell.path}")
         man = loaded["manifest"] or {}
-        anon_map = {str(k).upper(): v for k, v in (man.get("anon_map") or cell.anon_map()).items()}
+        anon_map = {str(k).upper(): v for k, v in (man.get("anon_map") or cell.anon_map(loaded)).items()}
         assets = list(anon_map.values())
         daily = loaded["results"]
         targets = ace_targets(loaded["decisions"])
@@ -735,7 +858,11 @@ def replay_nav(cell, prices="files", universe=None, tol=1e-6, check=False):
         capital = float((man.get("args") or {}).get("initial_capital", 1_000_000.0))
         normalize = None
     else:
-        anon_map = cell.anon_map()
+        check_react_universe(cell, loaded["summary"])
+        if not loaded["rebalances"] or not loaded["daily_nav"]:
+            raise ValueError(f"{cell.run}/{cell.universe}/{cell.sysdir}: results_raw.json has no rebalances or "
+                             f"daily_nav at {cell.path}")
+        anon_map = dict(MarketUniverse(_cell_tickers(cell, loaded)).anon_map)
         assets = list(anon_map.values())
         daily = loaded["daily_nav"]
         targets = react_targets(loaded["rebalances"], anon_map)

@@ -396,12 +396,54 @@ def test_lag1_end_to_end():
                     in sys_prompt, (system, rec["date"])
                 assert f"Realized per-asset returns to {rec['info_date']} (%)" in user, (system, rec["date"])
                 assert f"through {rec['date']}" not in sys_prompt and f"to {rec['date']}" not in user
+                # the decision screener is labelled with its own information date, not the decision date
+                assert f"Market screener AS OF {prev['info_date']} (the information date of the " \
+                    f"{prev['date']} decision)" in sys_prompt, (system, rec["date"])
+                assert "Market screener AS OF the decision date" not in sys_prompt, (system, rec["date"])
         assert os.path.basename(lag0) == "monthly_baseline_convictionriskharness_results.json"
         assert os.path.exists(outs["baseline"]) and os.path.exists(lag0), "lag-1 and lag-0 outputs coexist"
         assert json.load(open(accounting.sidecar_paths(lag0)["manifest"]))["info_lag"] == 0
         assert json.load(open(lag0)) != json.load(open(outs["baseline"])), "the lag must change what is decided"
     print("[run_monthly] --info_lag 1 end-to-end for baseline/memory_only/intra/adap_v2: _lag1 tag, manifest, "
-          "lagged reflection (prompt window ends at the info date), NAV at execution closes, request log")
+          "lagged reflection (prompt window ends at the info date, screener labelled with its info date), "
+          "NAV at execution closes, request log")
+
+
+def test_reflector_screener_asof():
+    """screener_asof is None or equal to the decision date at info lag 0: the Reflector prompt is
+    byte-identical to a call without it. A different date only changes the screener block's label."""
+    from ace_harness import agents as agents_mod
+    seen = []
+
+    def fake_chat(model, messages, temperature=0.0, max_tokens=700, stop=None):
+        seen.append([dict(m) for m in messages])
+        return '{"lessons": [], "bullet_checks": []}'
+
+    saved = agents_mod.chat
+    agents_mod.chat = fake_chat
+    try:
+        d = agents_mod.Debater()
+        kw = dict(executed_allocations={"ASSET_A": 50.0, "CASH": 50.0}, decision_prices={"ASSET_A": 100.0},
+                  realized_prices={"ASSET_A": 103.0}, playbook_text="[ri-00001] helpful=0 harmful=0 :: x",
+                  decision_screener_text="ASSET_A: Price=100.00")
+        d.post_task_reflect("2024-03-01", "2024-04-01", **kw)
+        d.post_task_reflect("2024-03-01", "2024-04-01", screener_asof=None, **kw)
+        d.post_task_reflect("2024-03-01", "2024-04-01", screener_asof="2024-03-01", **kw)
+        d.post_task_reflect("2024-03-01", "2024-03-28", screener_asof="2024-02-29", **kw)
+        d.post_task_reflect("2024-03-01", "2024-04-01", screener_asof="2024-02-29",
+                            **dict(kw, decision_screener_text=None))
+    finally:
+        agents_mod.chat = saved
+    assert seen[0] == seen[1] == seen[2], "lag 0: byte-identical Reflector prompt"
+    assert "Market screener AS OF the decision date (2024-03-01)" in seen[0][0]["content"]
+    lagged = seen[3][0]["content"]
+    assert "Market screener AS OF 2024-02-29 (the information date of the 2024-03-01 decision)" in lagged
+    assert "AS OF the decision date" not in lagged
+    assert lagged.replace("Market screener AS OF 2024-02-29 (the information date of the 2024-03-01 decision)",
+                          "Market screener AS OF the decision date (2024-03-01)").replace(
+        "through 2024-03-28", "through 2024-04-01") == seen[0][0]["content"], "only the label and window differ"
+    assert "Market screener" not in seen[4][0]["content"], "no screener text, no screener block"
+    print("[agents] Reflector screener_asof: identical at lag 0, labels the info date at lag 1")
 
 
 # --- 3. request log -------------------------------------------------------------------------------
@@ -734,6 +776,7 @@ def run_all():
     test_poisoned_future_whole_systems()
     test_request_log()
     test_lag1_end_to_end()
+    test_reflector_screener_asof()
     test_memory_logging_run_monthly()
     test_memory_logging_legacy_direct()
     test_memory_logging_dual_session()

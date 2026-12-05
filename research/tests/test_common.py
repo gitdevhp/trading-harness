@@ -2,8 +2,10 @@
 
     python3 -m research.tests.test_common [--fixture DIR]
 
-Builds the fixture campaign in a temporary directory (about 30 s) unless
---fixture points at one built by `python3 -m research.common.fixture DIR`.
+Builds the fixture campaign in a temporary directory (about 30 s) with the
+2024 log schema in the campaign cells (legacy_schema=True), as the real
+campaign_2024 logs are, unless --fixture points at one built by
+`python3 -m research.common.fixture DIR --legacy_schema`.
 No GPU, no network, no real prices.
 """
 import argparse
@@ -13,7 +15,9 @@ import io
 import json
 import math
 import os
+import glob
 import random
+import shutil
 import sys
 import tempfile
 import time
@@ -357,6 +361,293 @@ def test_pre_overlay_round_trip(fx):
 
 
 # ---------------------------------------------------------------------------
+# campaign: snapshots, schema, simulator parity, edge cases
+# ---------------------------------------------------------------------------
+
+def test_source_snapshots(fx):
+    """Each ReAct source has its own prices: a HARNESS replay on the ace
+    snapshot fails, on its own snapshot it passes."""
+    cache = os.path.join(fx, "price_cache")
+    a = C.load_frames(cache, ["ALFA"], "ace")["ALFA"]["Close"]
+    for source in ("yesharnessgpt", "noharness", "qwen_port"):
+        b = C.load_frames(cache, ["ALFA"], source)["ALFA"]["Close"]
+        rel = (b / a.reindex(b.index) - 1.0).abs()
+        assert not rel.isna().any() and 1e-5 < float(rel.max()) < 2e-3, (source, float(rel.max()))
+    n = 0
+    for c in C.list_cells(fx, sysdirs=["harness", "react", "qwen"]):
+        if c.sysdir != "harness" and c.run != "run2":
+            continue
+        wrong = C.make_universe(c.tickers, C.load_frames(cache, c.tickers, "ace"))
+        assert not C.replay_nav(c, prices="cache", universe=wrong)["ok"], c
+        assert C.replay_nav(c, prices="cache", universe=C.universe_for_cell(c))["ok"], c
+        n += 1
+    print(f"[campaign] ReAct sources differ from the ace snapshot: {n} ReAct replays fail on the ace prices "
+          "and pass on their own")
+
+
+def test_legacy_schema(fx, meta):
+    """The 2024 campaign ace cells carry the 2024 log schema; loaders and
+    replays work on them (test_replay covers every cell)."""
+    legacy = meta.get("legacy_schema") or []
+    if not legacy:
+        print("[fixture] SKIPPED the 2024-schema checks: this fixture was built without --legacy_schema")
+        return
+    assert legacy == sorted(s for s in meta["systems"] if s in C.CAMPAIGN_SYSDIRS and C.SYSDIRS[s].kind == "ace")
+    n = 0
+    for c in C.list_cells(fx, sysdirs=legacy):
+        loaded = C.load_ace_cell(c)
+        for rec in loaded["decisions"]:
+            assert tuple(rec) == F.LEGACY_RECORD_KEYS, (c, list(rec))
+            for rd in rec["rounds"]:
+                assert set(rd) <= set(F.LEGACY_ROUND_KEYS), (c, list(rd))
+                assert [k for k in F.LEGACY_ROUND_KEYS if k in rd] == list(rd), "key order kept"
+                assert len(rd.get("feedback") or "") <= F.LEGACY_FEEDBACK_CHARS
+        man = loaded["manifest"]
+        assert not set(F.LEGACY_DROP_MANIFEST) & set(man) and not set(F.LEGACY_DROP_ARGS) & set(man["args"])
+        assert man["status"] == "complete" and man["anon_map"] and man["tokens"]["calls"] > 0
+        u = C.universe_for_cell(c, loaded=loaded)  # info_lag defaults to 0 without the key
+        assert u.info_lag == 0
+        n += 1
+    reviewed = [rd for c in C.list_cells(fx, sysdirs=["debater"]) for rec in C.load_ace_cell(c)["decisions"]
+                for rd in rec["rounds"] if rd["reviewed"]]
+    assert reviewed and all("feedback" in rd and "n_lessons" in rd for rd in reviewed)
+    print(f"[fixture] {n} campaign ace cells carry the 2024 schema (no playbook_snapshot, lessons, "
+          "feedback_full, info_*; no info_lag / request_log in manifests)")
+
+
+def _engine_parity(u, start=START, end=END):
+    """simulate_nav(universe=u) against the real engine_monthly.run_backtest
+    with a policy whose targets depend on the state it is handed."""
+    from ace_harness import engine_monthly
+    assets = list(u.anon_universe)
+
+    def policy(d, s):
+        jit = (s["portfolio_value"] % 7.0) / 7.0  # value-dependent, so a wrong valuation shows
+        w = {a: s["allocations_pct"][a] * (1.0 + 0.1 * ((i + int(d[-2:])) % 3)) + 1.0 for i, a in enumerate(assets)}
+        tot = sum(w.values())
+        out = {a: v / tot * 94.0 for a, v in w.items()}
+        out[assets[0]] += jit
+        out["CASH"] = 6.0 - jit
+        return out
+
+    seen_engine, seen_sim = [], []
+
+    def decision_fn(d, state, log, rebalance_days):
+        seen_engine.append((d, json.dumps(state, sort_keys=True)))
+        return policy(d, state), {}
+
+    def target(d, state):
+        seen_sim.append((d, json.dumps(state, sort_keys=True)))
+        return policy(d, state)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        with contextlib.redirect_stdout(io.StringIO()):
+            res = engine_monthly.run_backtest(u, decision_fn, start, end, 1e6, os.path.join(tmp, "r.json"))
+    sim = C.simulate_nav(C.close_matrix(u, start, end), target, 1e6, universe=u)
+    assert [d for d, _ in seen_engine] == [d for d, _ in seen_sim] and len(seen_sim) == 11
+    worst = 0.0
+    for (d, se), (_, ss) in zip(seen_engine, seen_sim):
+        a, b = json.loads(se), json.loads(ss)
+        assert set(a) == set(b) and set(a["allocations_pct"]) == set(b["allocations_pct"])
+        for k in ("cash", "cash_pct", "portfolio_value"):
+            worst = max(worst, abs(a[k] - b[k]) / max(1.0, abs(a[k])))
+        for k in a["allocations_pct"]:
+            worst = max(worst, abs(a["allocations_pct"][k] - b["allocations_pct"][k]))
+    assert worst < 1e-9, worst
+    nav_err = max(abs(r["portfolio_value"] - v) / v for r, v in zip(res, sim["nav"]))
+    assert nav_err < 1e-8, nav_err
+    return seen_sim, sim
+
+
+def test_simulate_nav_info_lag(fx):
+    """At info_lag 1 the callable sees the info-date valuation, exactly the
+    engine's _info_portfolio_state; at lag 0 the day-t valuation."""
+    cache = os.path.join(fx, "price_cache")
+    cell = C.list_cells(fx, runs=["run1"], universes=["mag7"], sysdirs=["memory"])[0]
+    frames = C.load_frames(cache, cell.tickers)
+    u0 = C.make_universe(cell.tickers, frames)
+    u1 = C.make_universe(cell.tickers, frames, info_lag=1)
+    seen0, sim0 = _engine_parity(u0)
+    seen1, sim1 = _engine_parity(u1)
+    dec1 = {d["date"]: d for d in sim1["decisions"]}
+    differs = 0
+    for d, state in seen1:
+        s = json.loads(state)
+        pre = dec1[d]
+        info_px, px = u1.info_close_prices(d), u1.close_prices(d)
+        hold = {a: pre["pre_weights"][a] / 100.0 * pre["pre_value"] / px[a] for a in u1.anon_universe}
+        info_value = pre["pre_weights"]["CASH"] / 100.0 * pre["pre_value"] + sum(hold[a] * info_px[a] for a in hold)
+        assert abs(s["portfolio_value"] / info_value - 1) < 1e-12, d
+        differs += abs(s["portfolio_value"] - pre["pre_value"]) > 1.0
+    assert differs >= 10, "the lagged state is not the day-t valuation"
+    _raises(lambda: C.simulate_nav(C.close_matrix(u0)[list(reversed(u0.anon_universe))], lambda d, s: {},
+                                   universe=u0), match="closes columns")
+    print("[campaign] simulate_nav(universe=u) == engine_monthly.run_backtest at info_lag 0 and 1 (states and NAV); "
+          "at lag 1 the policy sees the info-date valuation")
+
+
+def test_tz_aware_frames(fx):
+    cache = os.path.join(fx, "price_cache")
+    cell = C.list_cells(fx, runs=["run2"], universes=["mag7"], sysdirs=["react"])[0]
+    frames = C.load_frames(cache, cell.tickers, "noharness")
+    aware = {t: f.tz_localize("America/New_York") for t, f in frames.items()}
+    assert all(f.index.tz is not None for f in aware.values())
+    u_naive, u_aware = C.make_universe(cell.tickers, frames), C.make_universe(cell.tickers, aware)
+    assert all(u_aware.data_cache[a].index.tz is None for a in u_aware.anon_universe)
+    assert aware[cell.tickers[0]].index.tz is not None, "the caller's frame is not modified"
+    assert C.close_matrix(u_aware).equals(C.close_matrix(u_naive))
+    raw = C.make_universe(cell.tickers, frames)
+    for a in raw.anon_universe:  # a universe filled by hand with tz-aware frames
+        raw.data_cache[a] = raw.data_cache[a].tz_localize("America/New_York")
+    assert C.close_matrix(raw).equals(C.close_matrix(u_naive))
+    assert C.replay_nav(cell, prices="cache", universe=u_aware)["ok"]
+    print("[campaign] tz-aware snapshots (yfinance Ticker.history fallback) load, replay and give the same closes")
+
+
+def test_cell_edge_cases(fx, tmp):
+    """Incomplete cells, missing ASSET_ORDER, ReAct order mismatch, tag_suffix."""
+    camp = os.path.join(tmp, "edge")
+    shutil.copytree(os.path.join(fx, "price_cache"), os.path.join(camp, "price_cache"))
+    for run in ("run1", "run2"):
+        shutil.copytree(os.path.join(fx, run), os.path.join(camp, run))
+    cells = {c.key: c for c in C.list_cells(camp)}
+
+    # an ace cell still running: no results yet, a running manifest and a partial decisions.jsonl
+    mem = cells[("run1", "mag7", "memory")]
+    os.remove(mem.files["results"])
+    with open(mem.files["manifest"]) as f:
+        man = json.load(f)
+    man["status"] = "running"
+    with open(mem.files["manifest"], "w") as f:
+        json.dump(man, f)
+    with open(mem.files["decisions"]) as f:
+        lines = f.readlines()
+    with open(mem.files["decisions"], "w") as f:
+        f.writelines(lines[:4])
+    mem = C.Cell(camp, "run1", "mag7", "memory", tickers=mem.tickers)
+    assert mem.stem and mem.files["manifest"] and mem.files["decisions"] and mem.files["results"] is None
+    assert not mem.complete and mem.missing() == ["no results", "manifest status 'running'"]
+    assert len(C.load_ace_cell(mem)["decisions"]) == 4
+    assert "run1/mag7/memory: incomplete cell" in _raises(lambda: C.replay_nav(mem))
+    # a ReAct cell without PROVENANCE (the driver reruns it) or without results
+    h = cells[("run1", "mag7", "harness")]
+    os.remove(h.files["provenance"])
+    h = C.Cell(camp, "run1", "mag7", "harness", tickers=h.tickers)
+    assert not h.complete and h.missing() == ["no provenance"]
+    _raises(lambda: C.replay_nav(h), match="run1/mag7/harness: incomplete cell (no provenance)")
+    q = cells[("run1", "mag7", "qwen")]
+    os.remove(q.files["results_raw"])
+    q = C.Cell(camp, "run1", "mag7", "qwen", tickers=q.tickers)
+    assert q.missing() == ["no results_raw"]
+    _raises(lambda: C.replay_nav(q), match="incomplete cell")
+
+    # no ASSET_ORDER tickers: fall back to the cell's own record
+    for sysdir in ("harness", "debater"):
+        bare = C.Cell(camp, "run2", "balanced15", sysdir, tickers=None)
+        full = cells[("run2", "balanced15", sysdir)]
+        assert bare.anon_map() == full.anon_map()
+        assert C.universe_for_cell(bare).raw_universe == full.tickers
+        assert C.replay_nav(bare, prices="cache")["ok"] and C.replay_nav(bare)["ok"]
+    # ASSET_ORDER disagrees with the order the ReAct script recorded
+    h2 = cells[("run2", "balanced15", "harness")]
+    shuffled = h2.tickers[1:] + h2.tickers[:1]
+    liar = C.Cell(camp, "run2", "balanced15", "harness", tickers=shuffled)
+    _raises(lambda: C.universe_for_cell(liar), match="anon map mismatch")
+    _raises(lambda: C.replay_nav(liar), match="results_raw universe")
+    assert C.check_react_universe(h2, C.load_react_cell(h2)["summary"])
+
+    # tag_suffix: a _lag1 variant next to the lag-0 output
+    deb = cells[("run2", "mag7", "debater")]
+    lag_stem = deb.stem + "_lag1"
+    for p in glob.glob(deb.stem + "_*"):
+        shutil.copy(p, lag_stem + p[len(deb.stem):])
+    assert C.Cell(camp, "run2", "mag7", "debater").stem == deb.stem, "tag=None keeps the campaign stem"
+    lag = C.list_cells(camp, runs=["run2"], universes=["mag7"], tag_suffix="_lag1")
+    by = {c.sysdir: c for c in lag}
+    assert by["debater"].stem == lag_stem and by["debater"].complete
+    assert all(not c.complete and c.files["results"] is None for c in lag if c.kind == "ace" and c.sysdir != "debater")
+    assert all(c.complete for c in lag if c.kind == "react"), "ReAct cells ignore tag_suffix"
+    assert C.replay_nav(by["debater"])["ok"]
+    _raises(lambda: C.list_cells(camp, runs=["run2"], tag="monthly_intra_convictionriskharness_lag1"),
+            FileNotFoundError)
+    _raises(lambda: C.Cell(camp, "run2", "mag7", "debater", tag="x", tag_suffix="_lag1"), match="not both")
+    print("[campaign] incomplete cells raise by name; running cells keep manifest and decisions readable; "
+          "ReAct needs PROVENANCE; no-ASSET_ORDER fallback; ReAct order mismatch caught; tag_suffix")
+
+
+def _fake_tickers(n):
+    return [f"Q{chr(65 + i // 26)}{chr(65 + i % 26)}" for i in range(n)]
+
+
+def test_many_tickers():
+    """40 tickers: labels ASSET_A..ASSET_Z, ASSET_AA..ASSET_AN, which sort
+    lexicographically before ASSET_B; nothing may reorder them."""
+    from ace_harness.market import MarketUniverse
+    tickers = _fake_tickers(40)
+    frames = F.synthetic_prices(tickers, seed=3)
+    u = C.make_universe(tickers, frames)
+    labels = list(u.anon_universe)
+    assert labels[26] == "ASSET_AA" and labels[-1] == "ASSET_AN" and sorted(labels) != labels
+    manifest = {"tickers": list(MarketUniverse(tickers).raw_universe), "anon_map": dict(MarketUniverse(tickers).anon_map)}
+    assert C.check_anon_map(u, json.loads(json.dumps(manifest)))
+    swapped = dict(manifest, anon_map=dict(manifest["anon_map"], **{tickers[1]: "ASSET_AB", tickers[27]: "ASSET_B"}))
+    _raises(lambda: C.check_anon_map(u, swapped), match="labels differ")
+    rng = np.random.default_rng(7)
+    alloc = _random_proposal(rng, labels)
+    assert C.to_anon(C.to_tickers(alloc, u.anon_map), u.anon_map) == alloc
+    assert list(C.to_tickers(alloc, u.anon_map))[:40] == tickers
+    mod = H.import_react_script("noharness.py")
+    mod.setup_universe(tickers)
+    assert mod.ANONYMOUS_UNIVERSE == labels and C.react_normalize(alloc, labels) == mod.normalize_allocations(alloc)
+    d = C.decision_dates(u, START, END)[5]
+    for _ in range(3):
+        p = _random_proposal(rng, labels)
+        assert H.react_apply(u, p, d) == H.react_apply_real(u, p, d)
+        assert H.ace_apply(u, p, d) == H.LambdaHarness(u, 1.0, True).apply(p, d)
+    closes = C.close_matrix(u)
+    assert list(closes.columns) == labels
+    seen, sim = _engine_parity(u)
+    assert list(sim["decisions"][0]["pre_weights"])[:40] == labels
+    days = list(closes.index)
+    daily = [{"date": dd, "prices": {t: float(frames[t].loc[dd, "Close"]) for t in reversed(tickers)}} for dd in days[:3]]
+    cm = C.close_matrix_from_daily(daily, dict(u.anon_map))
+    assert list(cm.columns) == labels and np.allclose(cm.to_numpy(), closes.iloc[:3].to_numpy(), rtol=0, atol=0)
+    # the fixture's Solver stub: HashChat's replies up to 32 assets, more digits beyond
+    from ace_harness.tests import golden_util as gu
+    for n in (5, 32):
+        anon = labels[:n]
+        stub, ref = gu.HashChat(anon, solver_override=F.solver_weights(anon)), gu.HashChat(anon)
+        msgs = [{"role": "system", "content": "You are an autonomous ReAct Portfolio Manager x"},
+                {"role": "user", "content": "Observation: screener"}]
+        assert stub("m", msgs) == ref("m", msgs)
+    w = F.solver_weights(labels)(int(gu.sha("probe"), 16), "")
+    assert list(w) == labels + ["CASH"] and len({w[a] for a in labels[32:]}) > 1
+    print("[campaign] 40 tickers (ASSET_AA..): make_universe, check_anon_map, to_anon/to_tickers, react_apply == real, "
+          "ace_apply == LambdaHarness, close matrices and simulate_nav keep the universe order")
+
+
+def test_fixture_decoding_guard():
+    F.check_decoding(F.MODEL, 0.0, 800, "solver")
+    F.check_decoding(F.MODEL, 0.0, 600, "debater")
+    _raises(lambda: F.check_decoding(F.MODEL, 0.1, 800, "solver"), AssertionError, "temperature=0.1")
+    _raises(lambda: F.check_decoding("other/model", 0.0, 800, "solver"), AssertionError, "campaign model")
+    _raises(lambda: F.check_decoding(F.MODEL, 0.0, 700, "solver"), AssertionError, "max_tokens=700")
+    _raises(lambda: F.check_decoding(F.MODEL, 0.0, 800, "reflector"), AssertionError, "used 4096")
+    fake = F.ReactFakeClient([], "salt")
+    msgs = [{"role": "user", "content": "2024-02-01 ASSET_A ASSET_B"}]
+    fake.create(model=F.MODEL, messages=msgs, temperature=0.0, max_tokens=800)
+    _raises(lambda: fake.create(model=F.MODEL, messages=msgs), AssertionError, "temperature")
+    _raises(lambda: fake.create(model=F.MODEL, messages=msgs, temperature=0.0, max_tokens=800, top_p=0.9),
+            TypeError)
+    ace_fake = F._FakeOpenAI(lambda *a, **k: "{}")
+    sysmsg = [{"role": "system", "content": "You are a portfolio Debater"}, {"role": "user", "content": "x"}]
+    ace_fake.chat.completions.create(model=F.MODEL, messages=sysmsg, temperature=0.0, max_tokens=600, stop=None)
+    _raises(lambda: ace_fake.chat.completions.create(model=F.MODEL, messages=sysmsg, temperature=0.7,
+                                                     max_tokens=600, stop=None), AssertionError, "debater")
+    print("[fixture] the fake LLM clients refuse any non-campaign decoding (temperature, model, budgets, extra args)")
+
+
+# ---------------------------------------------------------------------------
 # stats
 # ---------------------------------------------------------------------------
 
@@ -465,6 +756,52 @@ def test_stats_small_tests():
     print("[stats] fisher_exact_2x2, chi2_sf, cochran_q, spearman, exact sign flip")
 
 
+def _raises(fn, exc=ValueError, match=None):
+    try:
+        fn()
+    except exc as e:
+        assert match is None or match in str(e), (match, str(e))
+        return str(e)
+    raise AssertionError(f"expected {exc.__name__}")
+
+
+def test_stats_nonfinite():
+    """A NaN or inf anywhere must raise, never come back as t = inf, p = 0."""
+    rng = np.random.default_rng(6)
+    cl = np.repeat(np.arange(11), 4)
+    month = np.repeat(rng.normal(size=11), 4)
+    X = np.column_stack([np.ones(44), rng.normal(size=44)])
+    for bad in (np.nan, np.inf, -np.inf):
+        y = rng.normal(size=44)
+        y[5] = bad
+        _raises(lambda: S.wild_cluster_bootstrap_mean(y, cl, B=99), match="non-finite")
+        _raises(lambda: S.wild_cluster_bootstrap_coef(y, X, cl, 1, B=99), match="non-finite")
+        _raises(lambda: S.ols_cr1(y, X, cl), match="non-finite")
+        _raises(lambda: S.sign_flip_permutation(y, cl), match="non-finite")
+        _raises(lambda: S.permutation_corr(y, month, cl, n_perm=99), match="non-finite")
+        _raises(lambda: S.permutation_corr(month, y, cl, n_perm=99), match="non-finite")
+        Xb = X.copy()
+        Xb[3, 1] = bad
+        _raises(lambda: S.wild_cluster_bootstrap_coef(rng.normal(size=44), Xb, cl, 1, B=99), match="X has 1")
+        _raises(lambda: S.wild_cluster_bootstrap_coef(rng.normal(size=44), pd.DataFrame(Xb, columns=["c", "x"]),
+                                                      cl, "x", B=99), match="non-finite")
+        _raises(lambda: S.cochran_q([0.1, bad, 0.2], [0.1, 0.1, 0.1]), match="effects has 1")
+        _raises(lambda: S.cochran_q([0.1, 0.3, 0.2], [0.1, bad, 0.1]), match="ses has 1")
+    y = pd.Series(rng.normal(size=44))
+    y.iloc[[1, 7]] = np.nan
+    assert "2 non-finite" in _raises(lambda: S.wild_cluster_bootstrap_mean(y, cl, B=99))
+    # length mismatches are refused too
+    _raises(lambda: S.wild_cluster_bootstrap_mean(np.ones(43), cl, B=99), match="clusters has 44")
+    _raises(lambda: S.sign_flip_permutation(np.ones(43), cl), match="clusters has 44")
+    _raises(lambda: S.permutation_corr(np.ones(43), np.ones(44), cl), match="x has 43")
+    _raises(lambda: S.wild_cluster_bootstrap_coef(np.ones(44), X[:40], cl, 1, B=99), match="X has 40 rows")
+    _raises(lambda: S.cochran_q([1.0, 2.0], [1.0]), match="2 effects but 1")
+    # finite input still works, also from pandas
+    ok = S.wild_cluster_bootstrap_mean(pd.Series(rng.normal(size=44)), pd.Series(cl), B=99)
+    assert np.isfinite(ok["t"]) and 0 < ok["p_two"] <= 1 and all(np.isfinite(ok["ci95"]))
+    print("[stats] NaN / inf / length mismatch raise ValueError in every bootstrap, permutation and Q test")
+
+
 # ---------------------------------------------------------------------------
 # fixture
 # ---------------------------------------------------------------------------
@@ -501,10 +838,12 @@ def test_fixture_determinism_and_restore():
     import ace_harness.llm_client as llm
     import ace_harness.market as market_mod
     from ace_harness import accounting
+    H.import_react_script("yesharnessgpt.py")
+    cached = {k: id(v) for k, v in H._SCRIPT_MODULES.items()}
     before = (agents_mod.chat, llm._client, market_mod._download_ticker, accounting._git, accounting._utc_now,
               os.environ.get("ACE_PRICE_CACHE"), os.environ.get("SLURM_JOB_ID"), list(sys.argv))
     kw = dict(runs=("run1", "run2"), universes={"mag7": F.DEFAULT_UNIVERSES["mag7"]},
-              systems=("memory", "debater_stop", "base", "memlog", "react", "harness"))
+              systems=("memory", "debater_stop", "base", "memlog", "react", "harness"), legacy_schema=True)
     with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b:
         F.build_fixture(os.path.join(a, "c"), **kw)
         F.build_fixture(os.path.join(b, "c"), **kw)
@@ -518,6 +857,16 @@ def test_fixture_determinism_and_restore():
         assert memlog.files["results"] and memlog.system == "memory_only"
         for c in cells:
             C.replay_nav(c, check=True)
+            if c.kind != "ace":
+                continue
+            recs = C.read_jsonl(c.files["decisions"])
+            if c.sysdir in ("memlog", "base"):  # Stage 1 runs keep the full schema
+                assert all("playbook_snapshot" in r for r in recs) == (c.sysdir == "memlog"), c
+                assert "info_lag" in C.load_ace_cell(c)["manifest"], c
+            else:
+                assert all(tuple(r) == F.LEGACY_RECORD_KEYS for r in recs), c
+        meta_a = json.load(open(os.path.join(a, "c", "FIXTURE.json")))
+        assert meta_a["legacy_schema"] == ["debater_stop", "memory"]
         try:
             F.build_fixture(os.path.join(a, "c"), **kw)
             raise AssertionError("a non-empty root must be refused")
@@ -526,7 +875,40 @@ def test_fixture_determinism_and_restore():
     after = (agents_mod.chat, llm._client, market_mod._download_ticker, accounting._git, accounting._utc_now,
              os.environ.get("ACE_PRICE_CACHE"), os.environ.get("SLURM_JOB_ID"), list(sys.argv))
     assert before == after, "build_fixture must restore every global it patches"
-    print("[fixture] deterministic (byte-identical outputs on rebuild), base/memlog cells, globals restored")
+    assert {k: id(v) for k, v in H._SCRIPT_MODULES.items()} == cached, "patched ReAct modules must not be cached"
+    real = H.import_react_script("yesharnessgpt.py")
+    assert not isinstance(real.client, F.ReactFakeClient) and real._download_ticker is not F._no_download
+    print("[fixture] deterministic (byte-identical outputs on rebuild, 2024 schema included), base/memlog keep the "
+          "full schema, globals restored, ReAct module cache untouched")
+
+
+def test_fixture_variants(tmp):
+    """A run2-only, 40-ticker, full-schema build: run1 features follow the
+    run NAME (no dirty run2), more than 32 assets work end to end."""
+    root = os.path.join(tmp, "variants")
+    tickers = _fake_tickers(40)
+    with contextlib.redirect_stdout(io.StringIO()):
+        meta = F.build_fixture(root, runs=("run2",), universes={"diversified40": tickers},
+                               systems=("memory", "harness", "react"))
+    assert meta["jobs"] == {"run2": "1700002"} and meta["legacy_schema"] == []
+    run = C.read_run(os.path.join(root, "run2"))
+    assert not run["patches"] and run["label_seed"] == 2 and run["asset_order"]["diversified40"] != tickers
+    assert len(meta["fallback_dates"]["run2/diversified40/react"]) == 9, "all-EW REACT only in run1"
+    for c in C.list_cells(root):
+        rep_f, rep_c = C.replay_nav(c, check=True), C.replay_nav(c, prices="cache", check=True)
+        assert rep_f["n_decisions"] == rep_c["n_decisions"] == 11
+        loaded = c.load()
+        if c.kind == "ace":
+            assert loaded["manifest"]["git_dirty"] is False and len(loaded["manifest"]["anon_map"]) == 40
+            assert all("playbook_snapshot" in r for r in loaded["decisions"]), "full schema by default"
+            assert "ASSET_AN" in loaded["decisions"][0]["executed"]
+        elif c.sysdir == "harness":
+            u = C.universe_for_cell(c, loaded=loaded)
+            fb = set(meta["fallback_dates"]["run2/diversified40/harness"])
+            for r in loaded["rebalances"]:
+                hew = H.react_apply(u, C.equal_weight(u.anon_universe), r["date"])
+                assert (hew == C.to_anon(r["target_allocations"], c.anon_map())) == (r["date"] in fb)
+    print("[fixture] run2-only build: no dirty tree, no all-EW REACT; 40 tickers build and replay end to end")
 
 
 def main():
@@ -539,11 +921,14 @@ def main():
     test_stats_small_tests()
     test_stats_closed_form()
     test_stats_calibration()
+    test_stats_nonfinite()
+    test_fixture_decoding_guard()
+    test_many_tickers()
     with tempfile.TemporaryDirectory() as tmp:
         fx = args.fixture or os.path.join(tmp, "campaign")
         if not args.fixture:
-            meta = F.build_fixture(fx)
-            print(f"[fixture] built {len(C.list_cells(fx))} cells in {meta['seconds']}s")
+            meta = F.build_fixture(fx, legacy_schema=True)
+            print(f"[fixture] built {len(C.list_cells(fx))} cells (2024 log schema) in {meta['seconds']}s")
         with open(os.path.join(fx, "FIXTURE.json")) as f:
             meta = json.load(f)
         test_discovery(fx, meta)
@@ -555,6 +940,12 @@ def main():
         test_lambda_harness(fx)
         test_react_apply(fx, meta)
         test_pre_overlay_round_trip(fx)
+        test_legacy_schema(fx, meta)
+        test_source_snapshots(fx)
+        test_simulate_nav_info_lag(fx)
+        test_tz_aware_frames(fx)
+        test_cell_edge_cases(fx, tmp)
+        test_fixture_variants(tmp)
     test_fixture_determinism_and_restore()
     print(f"ALL research.common TESTS PASSED ({time.time() - t0:.0f}s)")
 

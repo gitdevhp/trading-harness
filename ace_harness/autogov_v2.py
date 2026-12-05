@@ -77,6 +77,7 @@ def make_autogover_v2(universe, solver, debater, consolidator, memory, memory_pa
             reflection = debater.post_task_reflect(
                 prev_date, realized_through, prev["targets"], prev["close_prices"], _realized_prices(universe, current_date),
                 playbook_text=decision_playbook, decision_screener_text=prev.get("screener"),
+                screener_asof=_info_date(universe, prev_date),
                 candidate_lessons=candidates,
                 probation_text=memory.format_bullets(probation, counts=evidence.counts_for(probation)),
                 bullet_check_cap=cfg.reflect_bullet_check_cap if gated else None,

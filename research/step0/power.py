@@ -6,6 +6,15 @@ Writes OUT/power.json and OUT/power.md. --from (default OUT) is where the
 0.6_regimes*.json and 0.7_same_state_noise.json outputs are read; --campaign is
 accepted for the Step 0 driver and not used.
 
+Inputs of the primary H1 scenario (same_state_components): both from 0.7's
+same-state d12, sigma_e = its pooled within-month SD and sigma_month^2 = the
+variance of its month means minus the sampling part mean_m(sigma_e^2 / n_m).
+The fallbacks are reported as scenarios, not as bounds: sigma_shadow with 0.6's
+month term puts d12's month variance into sigma_e (where it averages out over
+decisions) and adds 0.6's month term, so its MDE can lie above or below the
+primary one; 0.6's path-level components include the noise of states that have
+diverged. gates.md 'power' records this composition.
+
 Model of a same-state paired difference d (pp/month) for decision i in
 calendar month m, universe u and stream s (a stream is one (universe, start)
 path with its own label order):
@@ -57,6 +66,17 @@ NI_MARGIN = -0.20              # pp/month, H4
 STUDY4_STREAMS = (0, 4, 8)     # first decision month index; month 0 = Feb 2025, month 20 = Oct 2026
 EXTRA_STREAMS = (2, 6)         # Apr 2025 and Aug 2025 (0.7 rule)
 STUDY4_MONTHS = 21
+PRIMARY_RATIONALE = (
+    "H1 is a same-state paired estimand (plan section 5.5). Primary: both components from 0.7's same-state d12, "
+    "sigma_e = the pooled within-month SD and sigma_month^2 = the between-month variance of the month means minus "
+    "its sampling part (mean of sigma_e^2 / n_m). Without that split: sigma_e = sigma_shadow and 0.6's month "
+    "component (d12's month variance then sits in sigma_e, where it averages out, so this is not a bound: its MDE "
+    "can be above or below the primary one). Without 0.7: 0.6's path-level components of the H1-analog pair "
+    "(path-level noise also contains the noise of states that have diverged).")
+COMPOSITION_NOTE = (
+    "gates.md 'power' defines how the measured noise of 0.6 and 0.7 combine (definitions added 2026-12-05, before "
+    "any Step 0 output on campaign_2024); this code applies them as described in primary_rationale. Every scenario "
+    "is reported.")
 CHECK_ID = "power"
 TITLE = "Power and MDE for the held-out design, non-inferiority dilution, evidence budget"
 
@@ -262,11 +282,19 @@ def primary_regime_file(src):
     """The 0.6 output gates.md names primary: all runs, or the run-1-excluded
     variant when 0.1_integrity excluded run 1. Returns (path or None, note)."""
     integ = _load(os.path.join(src, "0.1_integrity.json"))
-    excluded = []
+    excluded, unverifiable = [], []
     if integ:
         for run, v in ((integ.get("gate") or {}).get("outcome") or {}).items():
             if isinstance(v, dict) and v.get("verdict") == "exclude":
                 excluded.append(run)
+            elif isinstance(v, dict) and v.get("verdict") == "unverifiable":
+                unverifiable.append(run)
+    if "run1" in unverifiable and "run1" not in excluded:
+        # report.UNDETERMINED_PRIMARY: gates.md 0.6 picks the variant from 0.1's verdict on run1
+        note = ("0.1 could not apply its rule to run1 (read by hand): primary 0.6 variant undetermined; "
+                "all runs used provisionally")
+        path = os.path.join(src, "0.6_regimes.json")
+        return (path if os.path.exists(path) else None), note
     if excluded:
         cands = [os.path.join(src, "0.6_regimes_excl_" + "_".join(sorted(excluded)) + ".json")]
         cands += sorted(glob.glob(os.path.join(src, "0.6_regimes_excl_*.json")))
@@ -282,9 +310,30 @@ def primary_regime_file(src):
     return (path if os.path.exists(path) else None), note
 
 
+def same_state_components(month_clustered):
+    """(sigma_month, sigma_e, info) of the same-state d12 from 0.7's month
+    split (results.month_clustered: sd_between_months, sd_within_months,
+    month_n), by the one-way method of moments for unbalanced months:
+        sigma_e^2     = pooled within-month variance,
+        sigma_month^2 = max(0, var(month means) - mean_m(sigma_e^2 / n_m)).
+    None when the split is missing."""
+    mc = month_clustered or {}
+    between, within, n_m = mc.get("sd_between_months"), mc.get("sd_within_months"), mc.get("month_n") or {}
+    counts = [int(v) for v in (n_m.values() if isinstance(n_m, dict) else n_m) if v]
+    if between is None or within is None or not counts:
+        return None
+    noise = sum(within ** 2 / n for n in counts) / len(counts)
+    var_month = max(0.0, between ** 2 - noise)
+    return math.sqrt(var_month), float(within), {"sd_between_months": between, "sd_within_months": within,
+                                                 "n_months": len(counts), "mean_n_per_month": sum(counts) / len(counts),
+                                                 "sampling_part_of_between_var": noise,
+                                                 "var_month_untruncated": between ** 2 - noise}
+
+
 def measured_inputs(src):
     """Components from 0.6 (path-level variance components of the H1-analog
-    pair) and 0.7 (sigma_shadow, the same-state per-decision SD)."""
+    pair) and 0.7 (sigma_shadow, the same-state per-decision SD, and its
+    between/within-month split)."""
     out = {"notes": []}
     path, note = primary_regime_file(src)
     out["notes"].append(note)
@@ -307,6 +356,11 @@ def measured_inputs(src):
         out["sigma_shadow"] = sig
     else:
         out["notes"].append("0.7_same_state_noise output (sigma_shadow) missing")
+    split = same_state_components(((ss or {}).get("results") or {}).get("month_clustered"))
+    if split is not None:
+        out["same_state"] = {"sigma_month": split[0], "sigma_e": split[1], **split[2]}
+    elif ss:
+        out["notes"].append("0.7 output has no between/within-month split (results.month_clustered)")
     return out
 
 
@@ -325,12 +379,24 @@ def run(out, src=None, alpha=0.05, power=0.80):
             alpha=alpha, power=power)
         primary, primary_name = scen["0.6_path_level"], "0.6_path_level"
     if sig_shadow is not None:
+        # sigma_shadow is the SD of d12 pooled over all states, so it already holds d12's month variance, but in
+        # sigma_e, where it averages out; 0.6's month term is added on top. Not a bound in either direction
+        # (reported; primary only when 0.7 has no between/within-month split)
         sm = reg.get("sigma_month")
         sm_note = "0.6 month component" if sm is not None else "plan default 0.3 (0.6 missing)"
         sm = sm if sm is not None else PLAN_DEFAULTS["sigma_month"]
-        scen["0.7_same_state"] = heldout_mde(sm, sig_shadow, alpha=alpha, power=power)
-        scen["0.7_same_state"]["sigma_month_source"] = sm_note
-        scen["0.7_same_state_t_df20"] = heldout_mde(sm, sig_shadow, alpha=alpha, power=power, df=STUDY4_MONTHS - 1)
+        name = "0.7_sigma_shadow_plus_0.6_month"
+        scen[name] = heldout_mde(sm, sig_shadow, alpha=alpha, power=power)
+        scen[name]["sigma_month_source"] = sm_note
+        scen[name]["note"] = ("sigma_e = sigma_shadow, which already contains d12's month variance (there it "
+                              "averages out), plus 0.6's month term: not a bound in either direction")
+        primary, primary_name = scen[name], name
+    ss = meas.get("same_state")
+    if ss is not None:
+        scen["0.7_same_state"] = heldout_mde(ss["sigma_month"], ss["sigma_e"], alpha=alpha, power=power)
+        scen["0.7_same_state"]["sigma_month_source"] = "0.7 between-month variance minus its sampling part"
+        scen["0.7_same_state_t_df20"] = heldout_mde(ss["sigma_month"], ss["sigma_e"], alpha=alpha, power=power,
+                                                    df=STUDY4_MONTHS - 1)
         primary, primary_name = scen["0.7_same_state"], "0.7_same_state"
     base = primary or scen["plan_defaults"]
     sm, se_ = base["inputs"]["sigma_month"], base["inputs"]["sigma_e"]
@@ -346,18 +412,26 @@ def run(out, src=None, alpha=0.05, power=0.80):
         outcome = {"mde_pp": None, "inputs": None, "threshold_pp": MDE_THRESHOLD}
         decision = "not applicable: no measured noise (0.6_regimes and 0.7_same_state_noise outputs missing)"
     else:
+        m10 = scen["primary_with_10_universes"]["mde"]
         outcome = {"mde_pp": primary["mde"], "se_pp": primary["se"], "scenario": primary_name,
                    "inputs": primary["inputs"], "N": primary["N"], "n_months": primary["n_months"],
-                   "threshold_pp": MDE_THRESHOLD}
+                   "threshold_pp": MDE_THRESHOLD, "mde_pp_at_10_universes": m10,
+                   "mde_pp_other_scenarios": {k: v["mde"] for k, v in scen.items()
+                                              if k not in (primary_name, "primary_with_10_universes")},
+                   "composition": COMPOSITION_NOTE}
+        undetermined = [n for n in meas.get("notes", []) if "primary 0.6 variant undetermined" in n]
+        if undetermined and primary_name != "0.7_same_state":
+            outcome["regime_variant"] = undetermined[0]
         if primary["mde"] > MDE_THRESHOLD:
             decision = (f"MDE {primary['mde']:.3f} pp/month > 0.30: add the next 2 baskets in maximin order "
-                        "(decided before any held-out call)")
+                        f"(decided before any held-out call; with 10 universes the MDE is {m10:.3f})")
         else:
             decision = f"MDE {primary['mde']:.3f} pp/month <= 0.30: keep 8 universes"
+        if outcome.get("regime_variant"):
+            decision += (" (provisional: the MDE uses 0.6 noise components, and " + outcome["regime_variant"]
+                         + ")")
     results = {"units": "pp per month", "measured": meas, "scenarios": scen, "primary_scenario": primary_name,
-               "primary_rationale": ("H1 is a same-state paired estimand: per-decision noise from 0.7 (sigma_shadow) "
-                                     "with the month shock of 0.6's H1-analog pair; without 0.7, 0.6's path-level "
-                                     "components (an upper bound on same-state noise)"),
+               "primary_rationale": PRIMARY_RATIONALE, "composition": COMPOSITION_NOTE,
                "design": design_summary(study4_design()), "noninferiority": ni, "evidence_budget": budget,
                "alpha": alpha, "power": power, "source_dir": os.path.abspath(src)}
     from research.step0 import report
@@ -371,8 +445,14 @@ def _f(x, nd=3):
 
 def _markdown(res):
     from research.step0.report import md_table
+    sc = res["scenarios"]
+    prim = res["primary_scenario"]
     L = ["Same-state paired mean, month clusters, one-sided alpha 0.05, power 0.80 (normal quantiles unless "
-         "noted). Units pp/month.", "", f"Measured inputs: {'; '.join(res['measured']['notes'])}.", "",
+         "noted). Units pp/month.", "", f"Measured inputs: {'; '.join(res['measured']['notes'])}.",
+         f"Primary scenario: {prim or 'none'}"
+         + (f" (MDE {_f(sc[prim]['mde'])}; with 10 universes {_f(sc['primary_with_10_universes']['mde'])}, with 5 "
+            f"streams {_f(sc['primary_with_5_streams']['mde'])})" if prim else "") + ".",
+         f"Composition: {res['composition']}", "",
          "## MDE for H1 (408 decisions per arm, 21 months, 8 universes unless noted)"]
     rows = []
     for name, s in res["scenarios"].items():

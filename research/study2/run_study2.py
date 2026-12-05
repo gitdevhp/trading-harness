@@ -2,15 +2,26 @@
 
     python3 -m research.study2.run_study2 --out DIR [--n_templates 50] [--seed 20261202]
                                           [--limit K] [--dry_run] [--skip_server_check]
+                                          [--allow_unregistered] [--allow_new_commit]
 
 Sends each of the 800 cells (50 templates x 16) once to the production ADAP
 Reflector call, ace_harness.agents.Debater().post_task_reflect(...), in the
 registered random order. The llm_client env vars apply (ACE_LLM_BASE_URL,
 ACE_DEBATER_MODEL, ...). Temperature 0 and max_tokens are those of agents.py.
 
+Registration (PREREG.md, "Registration"): a run that sends calls refuses to
+start unless the git tag research.study2.registration.REG_TAG exists, HEAD
+contains it, PREREG.md equals the tagged text, and the generated prompt set
+has the prompt_set_sha256 stated in the registered PREREG.md.
+--allow_unregistered skips this (tests and development only); the session
+records it and the analysis lists it as a deviation.
+
 Resumable: cells that already have a row in DIR/results.jsonl are skipped,
 after checking that their prompt hash is unchanged. --limit K sends at most K
-new cells in this invocation (same directory, same run).
+new cells in this invocation (same directory, same run). A resume on a commit
+where a file that builds prompts or codes replies changed
+(registration.CODING_PATHS) needs --allow_new_commit (a deviation). Only one
+process may use DIR at a time (DIR/.lock); a second one exits at once.
 
 Writes:
   DIR/results.jsonl       one row per cell (verdict, reason, lessons, raw reply, ...)
@@ -22,6 +33,8 @@ Writes:
 """
 import argparse
 import datetime
+import errno
+import fcntl
 import hashlib
 import json
 import os
@@ -30,7 +43,7 @@ import subprocess
 import sys
 import time
 
-from research.study2 import scenarios
+from research.study2 import registration, scenarios
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _REPO_ROOT = os.path.dirname(os.path.dirname(_HERE))
@@ -40,6 +53,7 @@ RESULTS = "results.jsonl"
 MANIFEST = "manifest.json"
 TEMPLATES = "templates.json"
 REQUEST_LOG = "requests.jsonl"
+LOCK = ".lock"
 _SECRET_ENV = ("ACE_LLM_API_KEY",)
 _TRANSPORT_RETRIES = 3
 
@@ -70,10 +84,38 @@ def messages_text(messages):
 
 
 def _write_json(path, data):
-    tmp = path + ".tmp"
+    tmp = f"{path}.{os.getpid()}.tmp"
     with open(tmp, "w") as f:
         json.dump(data, f, indent=2, sort_keys=False, default=float)
     os.replace(tmp, path)
+
+
+def acquire_lock(out_dir):
+    """Hold an exclusive lock on out_dir/.lock for the life of the process, or exit
+    if another process holds it (two runs appending to one results.jsonl would
+    send cells twice). flock is released when the process ends, even if killed."""
+    fd = os.open(os.path.join(out_dir, LOCK), os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
+            os.close(fd)
+            raise SystemExit(f"another run_study2 process is using {out_dir}; wait for it to finish "
+                             "(chain SLURM resumes with --dependency=afterany:<jobid>)")
+        # a filesystem without lock support (e.g. Lustre mounted without flock): run unlocked
+        print(f"[study2] WARNING: cannot lock {out_dir} ({exc}); make sure no other job uses it", flush=True)
+    os.ftruncate(fd, 0)
+    os.write(fd, f"pid={os.getpid()} host={platform.node()} utc={_utc_now()}\n".encode())
+    return fd
+
+
+def release_lock(fd):
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
 
 
 def _versions():
@@ -237,7 +279,9 @@ def _base_manifest(args, templates, cells, prompts, argv):
         "reflector_max_tokens": agents.REFLECTOR_MAX_TOKENS,
         "prereg_path": os.path.relpath(PREREG_PATH, _REPO_ROOT),
         "prereg_sha256": sha256_file(PREREG_PATH),
-        "templates_sha256": scenarios.templates_sha256(templates),
+        "registration": registration.registration(),
+        "templates_key_sha256": scenarios.templates_key_sha256(templates),
+        "templates_sha256": scenarios.templates_sha256(templates),  # information only (CPU dependent)
         "prompt_set_sha256": prompt_set_sha256(cells, prompts),
         "n_templates": len(templates),
         "n_cells": len(cells),
@@ -270,21 +314,35 @@ def dry_run(args, templates, cells, prompts, argv):
                      "n_distinct_prompts": len(set(hashes.values()))})
     _write_json(os.path.join(out, "prompt_hashes.json"), {"prompt_set_sha256": manifest["prompt_set_sha256"],
                                                           "prompts": hashes})
+    with open(PREREG_PATH, encoding="utf-8") as f:
+        stated = registration.registered_prompt_set_sha256(f.read())
+    manifest["prereg_prompt_set_sha256"] = stated
+    manifest["matches_prereg_prompt_set"] = stated == manifest["prompt_set_sha256"]
     _write_json(os.path.join(out, "manifest.json"), manifest)
     print(f"[study2] dry run: {len(cells)} prompts ({manifest['n_distinct_prompts']} distinct), "
-          f"prompt_set_sha256={manifest['prompt_set_sha256'][:12]} -> {out}")
+          f"prompt_set_sha256={manifest['prompt_set_sha256']} -> {out}")
+    print(f"[study2] PREREG.md states prompt_set_sha256={stated}: "
+          f"{'match' if manifest['matches_prereg_prompt_set'] else 'NO MATCH'}")
     return manifest
 
 
 def _check_templates_file(path, templates):
-    digest = scenarios.templates_sha256(templates)
-    if os.path.exists(path):
-        with open(path) as f:
-            stored = json.load(f)
-        if scenarios.templates_sha256(stored) != digest:
-            raise SystemExit(f"{path} differs from the templates this code generates: refusing to mix runs")
-    else:
+    """Write templates.json on the first session. On a resume, compare what the
+    prompts are built from (templates_key_sha256) and exit if it changed; a
+    difference only in the last bits of the full-precision price paths (another
+    CPU's SIMD code path) is noted, not fatal. The prompt hashes are checked
+    separately, cell by cell. Returns a note for the session record, or None."""
+    if not os.path.exists(path):
         _write_json(path, templates)
+        return None
+    with open(path) as f:
+        stored = json.load(f)
+    if scenarios.templates_key_sha256(stored) != scenarios.templates_key_sha256(templates):
+        raise SystemExit(f"{path} differs from the templates this code generates: refusing to mix runs")
+    if scenarios.templates_sha256(stored) != scenarios.templates_sha256(templates):
+        return "full-precision price paths differ in their last bits from templates.json (CPU code path); " \
+               "prompt inputs identical"
+    return None
 
 
 def run(args, templates, cells, prompts, argv):
@@ -292,13 +350,18 @@ def run(args, templates, cells, prompts, argv):
     os.makedirs(args.out, exist_ok=True)
     results_path = os.path.join(args.out, RESULTS)
     manifest_path = os.path.join(args.out, MANIFEST)
-    _check_templates_file(os.path.join(args.out, TEMPLATES), templates)
+    base = _base_manifest(args, templates, cells, prompts, argv)
+    reg_problems = registration.problems(base["registration"], base["prereg_sha256"], base["prompt_set_sha256"])
+    if reg_problems and not args.allow_unregistered:
+        raise SystemExit("[study2] refusing to send any call: " + "; ".join(reg_problems))
+    for msg in reg_problems:
+        print(f"[study2] WARNING (--allow_unregistered, recorded as a deviation): {msg}", flush=True)
+    templates_note = _check_templates_file(os.path.join(args.out, TEMPLATES), templates)
 
     cell_by_id = {c["cell_id"]: c for c in cells}
     expected_sha = {cid: sha256_text(messages_text(p["messages"])) for cid, p in prompts.items()}
     done = {}
     loaded, good_end, bad_tail = load_results(results_path)
-    _repair_tail(results_path, good_end, bad_tail)
     for row in loaded:
         cid = row.get("cell_id")
         if cid not in cell_by_id:
@@ -309,25 +372,44 @@ def run(args, templates, cells, prompts, argv):
             raise SystemExit(f"{results_path}: the prompt of {cid} changed since it was run: refusing to resume")
         done[cid] = row
 
-    base = _base_manifest(args, templates, cells, prompts, argv)
-    session = {"started_utc": _utc_now(), "n_done_before": len(done), "argv": list(argv),
-               "git_sha": base["git_sha"], "git_dirty": base["git_dirty"], "prereg_sha256": base["prereg_sha256"]}
+    session = {"started_utc": _utc_now(), "n_done_before": len(done), "argv": list(argv), "host": platform.node(),
+               "git_sha": base["git_sha"], "git_dirty": base["git_dirty"], "git_status": base["git_status"],
+               "prereg_sha256": base["prereg_sha256"], "prompt_set_sha256": base["prompt_set_sha256"],
+               "templates_sha256": base["templates_sha256"], "registration_problems": reg_problems,
+               "registration_commit": base["registration"].get("commit"),
+               "allow_unregistered": bool(reg_problems), "allow_new_commit": False}
+    if templates_note:
+        session["templates_note"] = templates_note
     if bad_tail is not None:
         session["dropped_partial_row"] = bad_tail[:500]
     if os.path.exists(manifest_path):
         with open(manifest_path) as f:
             manifest = json.load(f)
-        for key in ("prompt_set_sha256", "templates_sha256", "temperature", "max_tokens"):
+        for key in ("prompt_set_sha256", "n_cells", "temperature", "max_tokens"):
             if manifest.get(key) != base[key]:
                 raise SystemExit(f"{manifest_path}: {key} differs from this code ({manifest.get(key)} vs "
                                  f"{base[key]}): refusing to resume")
         if manifest.get("prereg_sha256") != base["prereg_sha256"]:
-            print(f"[study2] WARNING: PREREG.md changed since this run started (recorded as a deviation)")
+            print("[study2] WARNING: PREREG.md changed since this run started (recorded as a deviation)")
+        first_sha = (manifest.get("sessions") or [manifest])[0].get("git_sha")
+        changed = registration.coding_files_changed(first_sha, base["git_sha"])
+        if changed is not False:
+            what = (f"files that build prompts or code replies ({', '.join(registration.CODING_PATHS)}) changed "
+                    f"between commit {str(first_sha)[:12]} (first session) and {str(base['git_sha'])[:12]}"
+                    if changed else f"cannot compare commit {first_sha} (first session) with "
+                                    f"{base['git_sha']}")
+            if not args.allow_new_commit:
+                raise SystemExit(f"[study2] refusing to resume: {what}. Resume on the first session's commit, or "
+                                 "pass --allow_new_commit (recorded as a deviation)")
+            print(f"[study2] WARNING (--allow_new_commit, recorded as a deviation): {what}", flush=True)
+            session.update(allow_new_commit=True, new_commit_note=what)
         manifest.setdefault("sessions", []).append(session)
     else:
         manifest = dict(base, started_utc=session["started_utc"], sessions=[session])
+    _repair_tail(results_path, good_end, bad_tail)  # only after every check that can refuse the resume
     manifest["status"] = "running"
     manifest["server_models"] = None if args.skip_server_check else _server_models()
+    session["server_models"] = manifest["server_models"]
 
     request_log = os.path.join(os.path.abspath(args.out), REQUEST_LOG)
     method, restore_log = _set_request_log(request_log)
@@ -421,8 +503,13 @@ def main(argv=None):
     p.add_argument("--limit", type=int, default=None, help="send at most K new cells in this invocation")
     p.add_argument("--dry_run", action="store_true", help="build all prompts and write their hashes; no model call")
     p.add_argument("--skip_server_check", action="store_true", help="do not query the server's model list")
+    p.add_argument("--allow_unregistered", action="store_true",
+                   help="send calls without a valid registration (tests and development only; a deviation)")
+    p.add_argument("--allow_new_commit", action="store_true",
+                   help="resume although files that build prompts or code replies changed (a deviation)")
     args = p.parse_args(argv)
     os.makedirs(args.out, exist_ok=True)
+    lock_fd = acquire_lock(args.out)
     previous_env = os.environ.get("ACE_REQUEST_LOG")
     if not args.dry_run:  # env fallback for an llm_client without set_request_log (read at import)
         os.environ["ACE_REQUEST_LOG"] = os.path.join(os.path.abspath(args.out), REQUEST_LOG)
@@ -437,6 +524,7 @@ def main(argv=None):
             os.environ.pop("ACE_REQUEST_LOG", None)
         else:
             os.environ["ACE_REQUEST_LOG"] = previous_env
+        release_lock(lock_fd)
 
 
 if __name__ == "__main__":

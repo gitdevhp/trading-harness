@@ -35,13 +35,20 @@ month-start dates before the campaign start (2023 in the 2024 snapshot).
 Decision-level pairs: d = r(a) - r(b) in pp per (run, universe, month), one-month
 net returns at each system's own state (PATH LEVEL), for every memory system
 vs each twin present and for the placebo pair HARNESS+DEBATER vs DEBATER+STOP.
-"memory pooled" stacks every memory system against its first twin present.
+"memory pooled" stacks every memory system against its first twin present
+(memlog, a rerun of HARNESS+MEMORY, only in a (run, universe) without memory
+data). The features come from each run's ASSET_ORDER tickers and the ace price
+files (no cell file is needed), so one unreadable cell does not remove its
+universe; incomplete or truncated cells are skipped and named (ladder.Campaign).
 
 One feature at a time: d = b0 + b1 z + e, z the feature standardised over the
 regression sample, month-clustered CR1 se, wild cluster bootstrap p (WCR, Webb,
 --boot draws) and a month-block permutation p (--perm permutations of the
 months of the feature table, statistic the CR1 t). Placebo rejection rate = share
-of features whose placebo-pair slope has wild bootstrap p < 0.05.
+of features whose placebo-pair slope has wild bootstrap p < 0.05. These slopes
+are exploratory: p values are unadjusted, the number of tests is reported and
+Benjamini-Hochberg q values within each pair are added; only the PERSIST3 sign
+check is confirmatory.
 
 Noise components: for each pair, the balanced crossed random-effects model
 d = mu + month + universe + run + run:universe + e by the method of moments
@@ -94,6 +101,21 @@ def check_id(exclude_runs=(), info_lag=0):
 # Features
 # ---------------------------------------------------------------------------
 
+def bh_qvalues(ps):
+    """Benjamini-Hochberg q values (step-up, monotone), in the input order."""
+    m = len(ps)
+    if m == 0:
+        return []
+    order = sorted(range(m), key=lambda i: ps[i])
+    q = [0.0] * m
+    prev = 1.0
+    for rank in range(m, 0, -1):
+        i = order[rank - 1]
+        prev = min(prev, ps[i] * m / rank)
+        q[i] = min(1.0, prev)
+    return q
+
+
 def _spearman(a, b):
     if np.ptp(a) == 0 or np.ptp(b) == 0:
         return None
@@ -133,7 +155,11 @@ def features_at(P_, tau):
 
 
 class FeatureTable:
-    """Features per (universe, date) on the ace snapshot, cached."""
+    """Features per (universe, date) on the ace snapshot, cached. The close
+    matrix comes from a run's ASSET_ORDER tickers and the ace price files
+    (Campaign.run_universe), so no cell file is needed: one unreadable cell
+    does not remove its universe. The features do not depend on the label
+    order, so the first run whose prices load is used."""
 
     def __init__(self, camp, info_lag=0):
         self.camp, self.info_lag = camp, int(info_lag or 0)
@@ -141,15 +167,25 @@ class FeatureTable:
 
     def _matrix(self, uni):
         if uni not in self._mat:
-            cell = next((c for c in self.camp.cells if c.universe == uni and c.kind == "ace"), None)
-            u = self.camp.universe(cell, info_lag=0) if cell is not None else None
-            if u is None:
-                self._mat[uni] = None
-            else:
-                days = u.common_trading_days()
-                mat = C.close_matrix(u, days=days)
-                self._mat[uni] = (days, mat.to_numpy(dtype=float), self.camp.window(cell))
+            self._mat[uni] = None
+            for run in self.camp.runs:
+                u = self.camp.run_universe(run, uni, info_lag=0)
+                if u is not None:
+                    days = u.common_trading_days()
+                    mat = C.close_matrix(u, days=days)
+                    self._mat[uni] = (days, mat.to_numpy(dtype=float), self.camp.window_of_run(run))
+                    break
+            if self._mat[uni] is None:
+                self.camp.note(f"{uni}: no run with ace prices for its tickers; no features")
         return self._mat[uni]
+
+    def decision_dates(self, uni):
+        """The engine's rebalance dates of the campaign window for this universe."""
+        m = self._matrix(uni)
+        if m is None:
+            return []
+        days, _, (start, end) = m
+        return C.decision_dates_from_days([d for d in days if start <= d <= end])
 
     def at(self, uni, date):
         key = (uni, date)
@@ -217,8 +253,13 @@ def all_pairs(camp):
             firsts.add(a)
             pooled.append(df.assign(pair=name))
     if pooled:
+        df = pd.concat(pooled, ignore_index=True)
+        # memlog (a rerun of HARNESS+MEMORY) enters only in a (run, universe) without memory data
+        df["a"] = df["pair"].str.split("-").str[0]
+        have = set(map(tuple, df[["a", "run", "universe"]].drop_duplicates().to_numpy().tolist()))
+        df = df[[L.pooled_in(a, r, u, have) for a, r, u in zip(df["a"], df["run"], df["universe"])]]
         out["memory pooled"] = {"kind": "twin_pooled", "a": None, "b": None,
-                                "df": pd.concat(pooled, ignore_index=True)}
+                                "df": df.drop(columns="a").reset_index(drop=True)}
     return out
 
 
@@ -248,7 +289,7 @@ def slope_test(df, feat_table, feature, B, n_perm, seed):
     """Regression of d on the standardised feature, with WCR and month-block permutation p."""
     x = np.array([(feat_table.at(u, d) or {}).get(feature) for u, d in zip(df["universe"], df["date"])],
                  dtype=float)
-    keep = np.isfinite(x)
+    keep = np.isfinite(x) & np.isfinite(df["d"].to_numpy(dtype=float))
     sub = df[keep]
     x = x[keep]
     out = {"feature": feature, "n": int(keep.sum()), "n_missing_feature": int((~keep).sum())}
@@ -406,6 +447,7 @@ def position_bias(camp, B, seed):
     df = pd.DataFrame(recs)
 
     def fit(sub, col="dev_pp"):
+        sub = sub[np.isfinite(sub[col].to_numpy(dtype=float))]  # the statistics refuse non-finite values
         if len(sub) < 5 or sub["month"].nunique() < 3 or sub["pos"].nunique() < 2:
             return {"n": int(len(sub))}
         X = pd.DataFrame({"const": 1.0, "pos": sub["pos"].to_numpy()})
@@ -445,8 +487,8 @@ def run(campaign, out, exclude_runs=(), info_lag=0, boot=9999, n_perm=9999, seed
     # features and profiles
     feature_rows, profiles = [], {}
     for uni in camp.universes:
-        dates = sorted({r["date"] for c in camp.cells if c.universe == uni and c.kind == "ace"
-                        for r in camp.rows(c)})
+        dates = sorted(set(feats.decision_dates(uni)) | {r["date"] for c in camp.cells if c.universe == uni
+                                                          and c.kind == "ace" for r in camp.rows(c)})
         for d in dates:
             f = feats.at(uni, d)
             if f is not None:
@@ -468,7 +510,10 @@ def run(campaign, out, exclude_runs=(), info_lag=0, boot=9999, n_perm=9999, seed
     pair_res, comps = {}, {}
     for name, p in pairs.items():
         df = p["df"]
-        pair_res[name] = {"kind": p["kind"], "n": int(len(df)),
+        bad = ~np.isfinite(df["d"].to_numpy(dtype=float))
+        if bad.any():  # a missing price gives NaN; research.common.stats refuses it, so drop and count
+            df = p["df"] = df[~bad]
+        pair_res[name] = {"kind": p["kind"], "n": int(len(df)), "n_dropped_nonfinite": int(bad.sum()),
                           "mean": L.ci_mean(df["d"].to_numpy(), df["month"].tolist(), boot, seed),
                           "sign_flip": S.sign_flip_permutation(df["d"].to_numpy(), df["month"].tolist(),
                                                                n_perm=n_perm, seed=seed),
@@ -477,6 +522,15 @@ def run(campaign, out, exclude_runs=(), info_lag=0, boot=9999, n_perm=9999, seed
             comps[name] = {"note": "not computed for stacked pairs (several pairs share a run x universe x month cell)"}
         else:
             comps[name] = variance_components(df)
+
+    # multiplicity: every one-feature slope is exploratory except the PERSIST3 sign check
+    for name, pr in pair_res.items():
+        for key in ("p_wcb", "p_perm"):
+            feats_p = [(k, v.get(key)) for k, v in pr["slopes"].items() if v.get(key) is not None]
+            q = bh_qvalues([p for _, p in feats_p])
+            for (k, _), qv in zip(feats_p, q):
+                pr["slopes"][k]["q_bh_" + key[2:]] = qv
+    n_tests = sum(1 for pr in pair_res.values() for v in pr["slopes"].values() if v.get("p_wcb") is not None)
 
     # placebo calibration
     placebo_name = "-".join(PLACEBO)
@@ -497,8 +551,9 @@ def run(campaign, out, exclude_runs=(), info_lag=0, boot=9999, n_perm=9999, seed
         primary_method = "wild cluster bootstrap"
     pkey = "p_perm" if primary_method == "month-block permutation" else "p_wcb"
 
-    # PERSIST3 sign check on the H1-analog pair
-    h1 = next((n for n in pair_res if n.startswith("memory-")), None)
+    # PERSIST3 sign check on the H1-analog pair (HARNESS+MEMORY vs its first twin; its logged rerun otherwise)
+    h1 = next((n for n in pair_res if n.startswith("memory-")), None) or \
+        next((n for n in pair_res if n.startswith("memlog-")), None)
     sign_out = {"pair": h1, "moderator": MODERATOR, "registered_sign": "+"}
     if h1 and pair_res[h1]["slopes"][MODERATOR].get("t") is not None:
         s = pair_res[h1]["slopes"][MODERATOR]
@@ -547,6 +602,9 @@ def run(campaign, out, exclude_runs=(), info_lag=0, boot=9999, n_perm=9999, seed
     results = {"units": "pp per month (pairs, slopes per SD of the feature); features as documented",
                "variant": {"exclude_runs": list(exclude_runs), "info_lag": int(info_lag), "runs": camp.runs},
                "decisions": {"placebo": plc_dec, "persist3": sign_dec, "position_bias": pb_dec},
+               "multiplicity": {"n_slope_tests": n_tests, "status": "exploratory, unadjusted p values; q_bh_* are "
+                                "Benjamini-Hochberg q values within each pair over its features. Only the PERSIST3 "
+                                "sign check is confirmatory (gates.md 0.6)."},
                "features": feature_rows, "profiles": profiles, "pairs": pair_res, "noise_components": comps,
                "mde": mde, "position_bias": pb, "boot": boot, "n_perm": n_perm, "seed": seed,
                "missing": camp.missing, "campaign": camp.dir,
@@ -570,11 +628,16 @@ def _markdown(gate, res, primary_method):
     f = L.fmt
     out = [f"Runs: {', '.join(res['variant']['runs'])}; features through "
            + ("t" if not res["variant"]["info_lag"] else f"t minus {res['variant']['info_lag']} trading day(s)")
-           + f". Pairs are path level (each system at its own states). Primary inference: {primary_method}.", "",
-           "## Universe profiles (2023 formation window, means)"]
+           + f". Pairs are path level (each system at its own states). Primary inference: {primary_method}."]
+    if res["missing"]:
+        out.append(f"Missing ({len(res['missing'])}): " + "; ".join(res["missing"][:4])
+                   + (" ..." if len(res["missing"]) > 4 else ""))
+    out += ["", "## Universe profiles (2023 formation window, means)"]
     out += L.md_table(["universe", "n"] + list(FEATURES),
                       [[u, p["n_dates"]] + [f(p[k], 2) for k in FEATURES] for u, p in res["profiles"].items()])
-    out += ["", "## Pairs: mean d (pp/month) and one-feature slopes (pp per SD; * p < 0.05 by the primary method)"]
+    out += ["", f"## Pairs: mean d (pp/month) and one-feature slopes (pp per SD; exploratory, unadjusted: "
+                f"* p < 0.05 by the primary method, {res['multiplicity']['n_slope_tests']} slope tests; BH q values in "
+                "the JSON; only the PERSIST3 sign check is confirmatory)"]
     pkey = "p_perm" if primary_method == "month-block permutation" else "p_wcb"
     rows = []
     for name, p in res["pairs"].items():
@@ -592,6 +655,9 @@ def _markdown(gate, res, primary_method):
     rows = []
     for name, c in res["noise_components"].items():
         sd = c.get("sd_pp") or {}
+        if c.get("note") and not sd:  # e.g. stacked pairs: say why instead of a row of dashes
+            rows.append([name, "-", c["note"], "", "", "", "", ""])
+            continue
         rows.append([name, c.get("n", 0), f(sd.get("month")), f(sd.get("universe")), f(sd.get("run")),
                      f(sd.get("run_universe")), f(sd.get("residual")), f(c.get("sd_total_pp"))])
     out += L.md_table(["pair", "n", "month", "universe", "run", "run:universe", "residual", "total"], rows)
@@ -613,8 +679,6 @@ def _markdown(gate, res, primary_method):
         out.append(f"NVDA: {pb.get('NVDA')}")
     else:
         out.append(pb.get("note", "not run"))
-    if res["missing"]:
-        out += ["", f"Missing ({len(res['missing'])}): " + "; ".join(res["missing"][:4])]
     return out
 
 
