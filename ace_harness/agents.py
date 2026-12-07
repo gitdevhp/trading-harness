@@ -467,13 +467,25 @@ Proposed target allocations: {proposed_allocations}"""
 
     def post_task_reflect(self, decision_date, next_date, executed_allocations,
                            decision_prices, realized_prices, playbook_text=None, decision_screener_text=None,
-                           candidate_lessons=None, probation_text=None, bullet_check_cap=None):
+                           candidate_lessons=None, probation_text=None, bullet_check_cap=None,
+                           return_framing="absolute", screener_asof=None):
         """candidate_lessons / probation_text / bullet_check_cap are used only by
         ADAP-v2; with their defaults the prompt is byte-identical to before.
           candidate_lessons: lessons the critic nominated on decision_date, before
             the outcome was known; graded here against realized returns.
           probation_text: stored bullets not yet shown to the Solver, so they can
-            earn realized evidence before they influence a decision."""
+            earn realized evidence before they influence a decision.
+          return_framing: "absolute" (default, the production prompt, unchanged)
+            or "relative" (research/study2 only): the user message shows each
+            asset's return minus the equal-weight mean of all shown returns, in
+            percentage points. The system prompt is the same in both modes.
+          screener_asof: the date whose closes the decision screener was built
+            from (MarketUniverse.info_date(decision_date)). None, or a value equal
+            to decision_date (the default info lag 0), keeps the prompt
+            byte-identical. At info lag > 0 the screener block names that date
+            instead of calling it the decision date."""
+        if return_framing not in ("absolute", "relative"):
+            raise ValueError("return_framing must be 'absolute' or 'relative'")
         realized_return_pct = {}
         for asset, entry_price in decision_prices.items():
             exit_price = realized_prices.get(asset)
@@ -481,9 +493,13 @@ Proposed target allocations: {proposed_allocations}"""
                 realized_return_pct[asset] = round((exit_price - entry_price) / entry_price * 100.0, 2)
 
         memory_block = f"\n\nExisting experience memory (these exact bullets were shown to the Solver for this decision):\n{playbook_text}\n" if playbook_text else ""
+        lagged_asof = screener_asof is not None and str(screener_asof) != str(decision_date)
         screener_block = (
-            f"\n\nMarket screener AS OF the decision date ({decision_date}), i.e. the exact numbers "
-            f"the Solver had available when it made this call:\n{decision_screener_text}\n"
+            (f"\n\nMarket screener AS OF {screener_asof} (the information date of the {decision_date} decision), "
+             f"i.e. the exact numbers the Solver had available when it made this call:\n{decision_screener_text}\n"
+             if lagged_asof else
+             f"\n\nMarket screener AS OF the decision date ({decision_date}), i.e. the exact numbers "
+             f"the Solver had available when it made this call:\n{decision_screener_text}\n")
             if decision_screener_text else ""
         )
         probation_block = (
@@ -519,7 +535,15 @@ Respond ONLY with JSON, no other text:
                 '[{"id": "C0", "verdict": "confirmed" or "contradicted" or "unverifiable", '
                 '"reason": "1 short sentence citing the realized number"}]. Use "confirmed" ONLY when the realized '
                 "per-asset returns directly support the lesson's specific condition and consequence.")
-        user_prompt = f"""Executed allocations on {decision_date}: {executed_allocations}
+        if return_framing == "relative":
+            ew_mean = sum(realized_return_pct.values()) / len(realized_return_pct) if realized_return_pct else 0.0
+            # + 0.0 turns a rounded -0.0 into 0.0 so the prompt never shows "-0.0"
+            excess_return_pp = {a: round(r - ew_mean, 2) + 0.0 for a, r in realized_return_pct.items()}
+            user_prompt = f"""Executed allocations on {decision_date}: {executed_allocations}
+Realized per-asset returns to {next_date}, relative to the equal-weight average return of all assets (percentage points): {excess_return_pp}"""
+        else:
+            excess_return_pp = None
+            user_prompt = f"""Executed allocations on {decision_date}: {executed_allocations}
 Realized per-asset returns to {next_date} (%): {realized_return_pct}"""
 
         reply = chat(self.model, [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}],
@@ -529,7 +553,7 @@ Realized per-asset returns to {next_date} (%): {realized_return_pct}"""
         if not parse_ok:
             note_unparsed("reflector")
         parsed = parsed if parse_ok else {}
-        return {
+        out = {
             "lessons": _normalize_lessons(parsed.get("lessons")),
             "bullet_checks": _normalize_bullet_checks(parsed.get("bullet_checks"),
                                                       cap=_MAX_BULLET_CHECKS_PER_CALL if bullet_check_cap is None
@@ -538,6 +562,9 @@ Realized per-asset returns to {next_date} (%): {realized_return_pct}"""
             "realized_return_pct": realized_return_pct,
             "parse_ok": parse_ok,
         }
+        if excess_return_pp is not None:
+            out["excess_return_pp"] = excess_return_pp
+        return out
 
 
 class Consolidator:

@@ -24,6 +24,14 @@ import numpy as np
 import pandas as pd
 
 
+def _asof(universe, current_date):
+    """Last date the harness may read for a decision on current_date: the
+    universe's info date (see MarketUniverse.info_lag), or current_date itself
+    for universe-like objects without one. Identical to current_date at lag 0."""
+    info_date = getattr(universe, "info_date", None)
+    return info_date(current_date) if callable(info_date) else current_date
+
+
 class GPTInstitutionalRiskHarness:
     DEFAULT_PARAMS = {
         "target_vol": 0.18,              # vol-targeting scales exposure down toward this when max_vol is breached
@@ -80,13 +88,14 @@ class GPTInstitutionalRiskHarness:
 
     def _conviction_overlay(self, raw_weights, current_date):
         u = self.universe
+        asof = _asof(u, current_date)
         adjusted = {}
         for asset in u.anon_universe:
             w = raw_weights.get(asset, 0.0)
             if w == 0:
                 adjusted[asset] = 0.0
                 continue
-            closes = u.data_cache[asset].loc[:current_date]["Close"]
+            closes = u.data_cache[asset].loc[:asof]["Close"]
             cp = float(closes.iloc[-1])
             mom20 = (cp - float(closes.iloc[-20])) / float(closes.iloc[-20]) if len(closes) >= 20 else 0.0
             mom60 = (cp - float(closes.iloc[-60])) / float(closes.iloc[-60]) if len(closes) >= 60 else 0.0
@@ -104,7 +113,8 @@ class GPTInstitutionalRiskHarness:
         w_vec = np.array([weights_dict.get(a, 0.0) for a in u.anon_universe])
         if w_vec.sum() <= 0:
             return weights_dict
-        ret_dict = {a: u.data_cache[a].loc[:current_date]["Close"].pct_change().dropna() for a in u.anon_universe}
+        asof = _asof(u, current_date)
+        ret_dict = {a: u.data_cache[a].loc[:asof]["Close"].pct_change().dropna() for a in u.anon_universe}
         ret_df = pd.DataFrame(ret_dict).tail(126).fillna(0.0)
         port_vol = self._portfolio_vol(w_vec / 100.0, ret_df)
         if port_vol > self.params["max_vol"]:
@@ -114,9 +124,10 @@ class GPTInstitutionalRiskHarness:
 
     def _apply_breadth_overlay(self, weights_dict, current_date):
         u = self.universe
+        asof = _asof(u, current_date)
         above_200 = 0
         for asset in u.anon_universe:
-            closes = u.data_cache[asset].loc[:current_date]["Close"]
+            closes = u.data_cache[asset].loc[:asof]["Close"]
             cp = float(closes.iloc[-1])
             sma200 = float(closes.tail(200).mean()) if len(closes) >= 200 else cp
             if cp >= sma200:
@@ -132,10 +143,11 @@ class GPTInstitutionalRiskHarness:
 
     def _apply_conditional_stops(self, weights_dict, current_date):
         u = self.universe
+        asof = _asof(u, current_date)
         out = {}
         for asset in u.anon_universe:
             w = weights_dict.get(asset, 0.0)
-            closes = u.data_cache[asset].loc[:current_date]["Close"]
+            closes = u.data_cache[asset].loc[:asof]["Close"]
             cp = float(closes.iloc[-1])
             self.asset_peaks[asset] = max(self.asset_peaks.get(asset, cp), cp)
             peak = self.asset_peaks[asset]
@@ -233,13 +245,14 @@ class SimpleTrailingRiskHarness:
 
     def apply(self, raw_allocs: dict, current_date: str, portfolio_value: float = None) -> dict:
         u = self.universe
+        asof = _asof(u, current_date)
         harnessed = dict(raw_allocs)
         cash_reallocated = 0.0
 
         for asset in u.anon_universe:
             if asset not in harnessed:
                 continue
-            closes = u.data_cache[asset].loc[:current_date]["Close"]
+            closes = u.data_cache[asset].loc[:asof]["Close"]
             cp = float(closes.iloc[-1])
             self.position_peaks[asset] = max(self.position_peaks.get(asset, cp), cp)
             sma200 = float(closes.tail(200).mean()) if len(closes) >= 200 else cp
@@ -311,9 +324,10 @@ class SimpleMomentumHarness:
         u = self.universe
         out = {a: float(raw_allocs.get(a, 0.0)) for a in u.anon_universe}
         cash = float(raw_allocs.get("CASH", 0.0))
+        asof = _asof(u, current_date)
 
         for asset in u.anon_universe:
-            closes = u.data_cache[asset].loc[:current_date]["Close"]
+            closes = u.data_cache[asset].loc[:asof]["Close"]
             cp = float(closes.iloc[-1])
             sma200 = float(closes.tail(200).mean()) if len(closes) >= 200 else cp
             mom120 = (cp / float(closes.iloc[-120]) - 1.0) if len(closes) >= 120 else 0.0
@@ -395,6 +409,7 @@ class ConvictionHarness:
 
     def apply(self, raw_allocs: dict, current_date: str, portfolio_value: float = None) -> dict:
         u = self.universe
+        asof = _asof(u, current_date)
         adjusted = {a: float(raw_allocs.get(a, 0.0)) for a in u.anon_universe}
 
         # Step 1: Per-asset conviction scoring (long-term momentum biased).
@@ -402,7 +417,7 @@ class ConvictionHarness:
         # ordering — zero-weight assets stay at zero after the tilt regardless.
         scores = {}
         for asset in u.anon_universe:
-            closes = u.data_cache[asset].loc[:current_date]["Close"]
+            closes = u.data_cache[asset].loc[:asof]["Close"]
             cp = float(closes.iloc[-1])
             m20  = cp / float(closes.iloc[-20])  - 1.0 if len(closes) >= 21  else 0.0
             m60  = cp / float(closes.iloc[-60])  - 1.0 if len(closes) >= 61  else 0.0
@@ -428,7 +443,7 @@ class ConvictionHarness:
         # Step 3: Portfolio vol targeting.
         vec = np.array([adjusted[a] for a in u.anon_universe], dtype=float)
         if vec.sum() > 0:
-            returns = {a: u.data_cache[a].loc[:current_date]["Close"].pct_change().dropna() for a in u.anon_universe}
+            returns = {a: u.data_cache[a].loc[:asof]["Close"].pct_change().dropna() for a in u.anon_universe}
             ret_df = pd.DataFrame(returns).tail(126).fillna(0.0)
             vol = self._portfolio_vol(vec / 100.0, ret_df)
             if vol > self.params["max_vol"]:
@@ -438,7 +453,7 @@ class ConvictionHarness:
         # Step 4: Breadth regime overlay — bidirectional.
         above_200 = 0
         for asset in u.anon_universe:
-            closes = u.data_cache[asset].loc[:current_date]["Close"]
+            closes = u.data_cache[asset].loc[:asof]["Close"]
             cp = float(closes.iloc[-1])
             sma200 = float(closes.tail(200).mean()) if len(closes) >= 200 else cp
             above_200 += int(cp >= sma200)

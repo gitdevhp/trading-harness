@@ -6,6 +6,10 @@
   <stem>_decisions.jsonl  one record per rebalance: inputs, every round's
                           proposal, executed weights, governance state, tokens
   <stem>_evidence.json    ADAP-v2 realized-evidence counts per memory bullet
+  <stem>_requests.jsonl   opt-in (run_monthly --log_requests): one line per LLM
+                          request with hashes of the request and reply
+                          (llm_client.set_request_log). The .jsonl suffix keeps it
+                          out of every "*.json" results glob (make_table, audit_run).
 
 plus prepare_memory(), which refuses to silently reuse a playbook left behind
 by an earlier (e.g. crashed) run of the same backtest window.
@@ -27,7 +31,12 @@ _SUFFIXES = {
     "manifest": "_manifest.json",
     "decisions": "_decisions.jsonl",
     "evidence": "_evidence.json",
+    "requests": "_requests.jsonl",
 }
+# Memory/governance logging keys a decision function may put in meta; copied
+# into the decision record when present (see harnesses.py / autogov_v2.py).
+_MEMORY_LOG_KEYS = ("playbook_snapshot", "critic_playbook", "solver_playbook", "reflection", "curator",
+                    "risk_tuner_deltas")
 _SECRET_ENV = ("ACE_LLM_API_KEY",)
 
 
@@ -190,12 +199,45 @@ def _usage_delta(before, after):
             for k in ("calls", "prompt", "completion", "total", "truncated", "unparsed")}
 
 
+def _execution_view(universe, current_date, portfolio_state):
+    """(portfolio_value, pre_weights) at current_date's close, the engine's
+    execution inputs. At info_lag 0 that is portfolio_state itself. At
+    info_lag > 0 the engine hands decision_fn a state valued at info-date
+    closes; the holdings are recovered from it (weight x value / info price)
+    and revalued at current_date's close, so the record keeps its meaning."""
+    if not int(getattr(universe, "info_lag", 0) or 0):
+        return portfolio_state["portfolio_value"], portfolio_state["allocations_pct"]
+    info_prices = universe.info_close_prices(current_date)
+    prices = universe.close_prices(current_date)
+    info_value = portfolio_state["portfolio_value"]
+    cash = portfolio_state["cash"]
+    holdings = {a: (portfolio_state["allocations_pct"][a] / 100.0 * info_value / info_prices[a]
+                    if info_prices[a] > 0 else 0.0) for a in universe.anon_universe}
+    value = cash + sum(holdings[a] * prices[a] for a in universe.anon_universe)
+    weights = {a: (holdings[a] * prices[a] / value * 100.0 if value > 0 else 0.0) for a in universe.anon_universe}
+    weights["CASH"] = cash / value * 100.0 if value > 0 else 0.0
+    return value, weights
+
+
 def wrap_with_decision_log(decision_fn, log_path, universe, risk_harness=None):
     """Outermost wrapper: appends one JSON line per rebalance and keeps a
     per-task token list on wrapped.per_task. Never changes the decision.
     Per-round candidates are also run through the risk harness when it is
     stateless, so the realized value of each round can be computed offline
-    without any extra LLM call."""
+    without any extra LLM call.
+
+    Memory systems also log what memory did (keys in _MEMORY_LOG_KEYS, when
+    the decision function provides them): the playbook text the Solver and the
+    critic saw, the Reflector's output (with of_date and realized_through,
+    the date whose closes priced the realized returns), every Curator call
+    (lessons in, llm_call, raw ops, apply_delta_ops result; llm_call is False
+    for an empty lesson list, which sends no request) and the RiskTuner's
+    deltas. Reviewed rounds carry the full lesson list and the untruncated
+    feedback. dual_session rounds also carry the per-round "playbook".
+
+    With universe.info_lag > 0, portfolio_value / pre_weights stay at the
+    execution close; info_date, info_portfolio_value and info_pre_weights
+    record the state the decision saw."""
     stateless = bool(getattr(risk_harness, "STATELESS", False))
     open(log_path, "w").close()
     per_task = []
@@ -217,20 +259,25 @@ def wrap_with_decision_log(decision_fn, log_path, universe, risk_harness=None):
             alloc = rd.get("allocations")
             review = rd.get("review") or {}
             entry = {"round": rd.get("round"), "allocations": alloc, "reviewed": bool(review)}
+            if "playbook" in rd:  # dual_session: the playbook differs per round
+                entry["playbook"] = rd["playbook"]
             if review:
                 for key in ("verdict", "direction", "should_refine", "should_store", "parse_ok"):
                     entry[key] = review.get(key)
                 entry["n_lessons"] = len(review.get("lessons") or [])
                 entry["feedback"] = str(review.get("feedback") or "")[:300]
+                entry["lessons"] = list(review.get("lessons") or [])
+                entry["feedback_full"] = str(review.get("feedback") or "")
             if stateless and alloc:
                 entry["harnessed"] = risk_harness.apply(alloc, current_date, portfolio_state["portfolio_value"])
             rounds.append(entry)
 
+        exec_value, exec_weights = _execution_view(universe, current_date, portfolio_state)
         record = {
             "task_idx": len(per_task),
             "date": current_date,
-            "portfolio_value": portfolio_state["portfolio_value"],
-            "pre_weights": portfolio_state["allocations_pct"],
+            "portfolio_value": exec_value,
+            "pre_weights": exec_weights,
             "close_prices": universe.close_prices(current_date),
             "executed": executed,
             "pre_harness": meta.get("pre_harness_allocations"),
@@ -242,6 +289,13 @@ def wrap_with_decision_log(decision_fn, log_path, universe, risk_harness=None):
             "governance": meta.get("governance"),
             "tokens": tokens,
         }
+        if int(getattr(universe, "info_lag", 0) or 0):
+            record.update(info_lag=universe.info_lag, info_date=universe.info_date(current_date),
+                          info_portfolio_value=portfolio_state["portfolio_value"],
+                          info_pre_weights=portfolio_state["allocations_pct"])
+        for key in _MEMORY_LOG_KEYS:
+            if key in meta:
+                record[key] = meta[key]
         with open(log_path, "a") as f:
             f.write(json.dumps(record, default=float) + "\n")
         per_task.append({"date": current_date, **tokens})

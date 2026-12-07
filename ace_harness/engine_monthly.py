@@ -19,11 +19,33 @@ so every harness in harnesses.py — make_intra_task, make_inter_task,
 make_dual_timescale, make_dual_session, make_dual_permanent — plugs into
 this engine completely unchanged. Only the execution mechanics differ,
 never the self-improvement structure wired around them.
+
+Information lag (opt-in): when universe.info_lag > 0 the portfolio_state
+handed to decision_fn is valued at the closes of universe.info_date(t)
+(holdings x info-date price; cash unchanged), since a decision taken before
+day t's close only knows the previous valuation. Execution, fees, NAV and
+everything recorded still use day t's close. With info_lag == 0 (the
+default) nothing changes.
 """
 import json
 import pandas as pd
 
 FEE_RATE = 0.0015
+
+
+def _info_portfolio_state(universe, current_date, holdings, cash):
+    """portfolio_state valued at the info date's closes (info_lag > 0 only)."""
+    prices = universe.info_close_prices(current_date)
+    value = cash + sum(holdings[a] * prices[a] for a in universe.anon_universe)
+    allocations_pct = {
+        a: ((holdings[a] * prices[a]) / value * 100.0 if value > 0 else 0.0)
+        for a in universe.anon_universe
+    }
+    allocations_pct["CASH"] = cash / value * 100.0 if value > 0 else 0.0
+    return {
+        "cash": cash, "cash_pct": allocations_pct["CASH"],
+        "portfolio_value": value, "allocations_pct": allocations_pct,
+    }
 
 
 def run_backtest(
@@ -50,6 +72,7 @@ def run_backtest(
     results = []
     decision_log = {}
     meta = {}  # initialize so the variable is always in scope below
+    info_lag = int(getattr(universe, "info_lag", 0) or 0)
 
     for idx, current_date in enumerate(trading_days):
         prices = universe.close_prices(current_date)
@@ -69,6 +92,8 @@ def run_backtest(
                 "cash": cash, "cash_pct": allocations_pct["CASH"],
                 "portfolio_value": value, "allocations_pct": allocations_pct,
             }
+            if info_lag > 0:
+                portfolio_state = _info_portfolio_state(universe, current_date, holdings, cash)
 
             raw_target_allocs, meta = decision_fn(current_date, portfolio_state, decision_log, rebalance_days)
 
