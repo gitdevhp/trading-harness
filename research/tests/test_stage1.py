@@ -659,6 +659,10 @@ def make_standins(root):
     repo = os.path.join(root, "repo")
     os.makedirs(os.path.join(repo, "research", "study2"))
     os.symlink(os.path.join(C.REPO_ROOT, "ace_harness"), os.path.join(repo, "ace_harness"))
+    # the research helpers the script runs during its checks (research.stage1.asset_order)
+    shutil.copy(os.path.join(C.REPO_ROOT, "research", "__init__.py"), os.path.join(repo, "research", "__init__.py"))
+    for pkg in ("common", "stage1"):
+        os.symlink(os.path.join(C.REPO_ROOT, "research", pkg), os.path.join(repo, "research", pkg))
     with open(os.path.join(repo, "research", "study2", "PREREG.md"), "w") as f:
         f.write("stand-in registration\n")
     with open(os.path.join(repo, "README"), "w") as f:
@@ -1011,6 +1015,31 @@ def test_run_stage1_dry_runs(tmp):
     for r in ("run1", "run2", "run3"):  # no sha256 lists: the existence check still stops the job
         os.remove(os.path.join(camp_bad, r, "price_cache.sha256"))
     fails({"JOB": "base", "CAMPAIGN": camp_bad}, "price file(s) missing")
+    # campaign_2024/run1 predates ASSET_ORDER: the order is rebuilt from the run's cell manifests
+    camp_old = os.path.join(tmp, "sh", "campaign_run1_no_order")
+    shutil.copytree(camp, camp_old)
+    os.remove(os.path.join(camp_old, "run1", "ASSET_ORDER"))
+    fails({"JOB": "determinism", "CAMPAIGN": camp_old}, "could not be rebuilt from its cells")
+    from ace_harness.market import MarketUniverse
+    for i, u in enumerate(U.UNIVERSES):
+        d = os.path.join(camp_old, "run1", u, "memory")
+        os.makedirs(d)
+        amap = dict(MarketUniverse(U.ordered(u, 0)).anon_map)
+        man = {"status": "complete", "anon_map": amap}
+        if i % 2 == 0:  # older manifests carry only anon_map; the labels then give the order
+            man["tickers"] = U.ordered(u, 0)
+        with open(os.path.join(d, "monthly_memory_only_convictionriskharness_manifest.json"), "w") as f:
+            json.dump(man, f)
+    ok({"JOB": "determinism", "CAMPAIGN": camp_old}, "rebuilding run1's ticker order from its cell manifests",
+       bindir=bindir)
+    ok({"JOB": "memlog", "CAMPAIGN": camp_old, "LABEL_SEEDS": "0 2 3"}, "--systems memory_only", bindir=bindir)
+    shuffled = os.path.join(camp_old, "run1", "mag7", "memory", "monthly_memory_only_convictionriskharness_manifest.json")
+    man = json.load(open(shuffled))
+    man["tickers"] = U.ordered("mag7", 2)
+    man["anon_map"] = dict(MarketUniverse(U.ordered("mag7", 2)).anon_map)
+    json.dump(man, open(shuffled, "w"))
+    fails({"JOB": "determinism", "CAMPAIGN": camp_old},
+          "run1: the ticker order rebuilt with seed 0 differs from run1's cell manifests")
     print(f"[run_stage1.sh] DRY_RUN for every JOB prints the expected commands and writes nothing; "
           f"{n_fail[0]} refusal paths stop it ({time.time() - t0:.0f}s)")
 

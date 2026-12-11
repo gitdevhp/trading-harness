@@ -316,8 +316,20 @@ has_job determinism && check_config det "${DET_DIR}/RUN_CONFIG" "$DET_CONFIG"
 # ── Ticker orders: rebuilt with ace_harness.universes, must equal the campaign's ─
 declare -A TICKERS=()
 prepare_order() {  # run, seed
-    local run="$1" seed="$2" camp="${CAMPAIGN}/$1/ASSET_ORDER" text="" u line
-    [[ -f "$camp" ]] || die "${camp} is missing: cannot check ${run}'s ticker order"
+    local run="$1" seed="$2" camp="${CAMPAIGN}/$1/ASSET_ORDER" text="" u line camp_text="" source
+    # campaign_2024/run1 predates ASSET_ORDER: its order is rebuilt from the run's own cell manifests
+    # (research.stage1.asset_order, which also checks that every cell agrees) and then checked exactly
+    # like a file
+    if [[ -f "$camp" ]]; then
+        camp_text="$(cat "$camp")"
+        source="$camp"
+    else
+        echo "NOTE: ${camp} is missing (the run predates ASSET_ORDER); rebuilding ${run}'s ticker order" \
+             "from its cell manifests"
+        camp_text="$("$PYTHON" -m research.stage1.asset_order "$CAMPAIGN" "$run")" \
+            || die "${camp} is missing and ${run}'s ticker order could not be rebuilt from its cells (see above)"
+        source="${run}'s cell manifests (no ${camp})"
+    fi
     local cfg="${CAMPAIGN}/${run}/RUN_CONFIG"
     if [[ -f "$cfg" ]]; then
         local cseed
@@ -330,18 +342,19 @@ prepare_order() {  # run, seed
         [[ -n "$line" ]] || continue
         u="${line%%:*}"
         text+="${u}: $("$PYTHON" -m ace_harness.universes "$u" --seed "$seed")"$'\n'
-    done < "$camp"
-    if [[ "$text" != "$(cat "$camp")"$'\n' ]]; then
-        echo "--- ${camp}"; cat "$camp"; echo "--- python -m ace_harness.universes, seed ${seed}"; printf '%s' "$text"
-        die "${run}: the ticker order rebuilt with seed ${seed} differs from ${camp}"
+    done <<< "$camp_text"
+    if [[ "$text" != "$camp_text"$'\n' ]]; then
+        echo "--- ${source}"; printf '%s\n' "$camp_text"; echo "--- python -m ace_harness.universes, seed ${seed}"
+        printf '%s' "$text"
+        die "${run}: the ticker order rebuilt with seed ${seed} differs from ${source}"
     fi
     while IFS= read -r line; do
         [[ -n "$line" ]] || continue
         TICKERS["${run}:${line%%:*}"]="$(echo "${line#*:}" | xargs)"
-    done < "$camp"
+    done <<< "$camp_text"
     local out="${OUT_ROOT}/${run}/ASSET_ORDER"
     if [[ -f "$out" ]]; then
-        cmp -s "$out" "$camp" || die "${out} differs from ${camp}"
+        [[ "$(cat "$out")" == "$camp_text" ]] || die "${out} differs from ${source}"
     else
         queue_write any "$out" "$text" write
     fi
