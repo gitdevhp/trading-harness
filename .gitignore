@@ -44,3 +44,7 @@ hf_cache/
 # Test / result artefacts (large JSON outputs)
 # Uncomment if you want to exclude backtest results:
 # *.json
+paper/*.aux
+paper/*.log
+paper/*.out
+paper/*.toc
