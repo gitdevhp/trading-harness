@@ -1,0 +1,58 @@
+% Standalone build of the finance stress test (main-text subsection + appendix).
+% Compile from paper/: pdflatex finance_standalone && pdflatex finance_standalone
+% Page geometry follows the ICLR layout (5.5in x 9in text block, 10pt Times,
+% unindented paragraphs separated by vertical space).
+\documentclass[10pt]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{times}
+\usepackage[letterpaper,textwidth=5.5in,textheight=9in,centering]{geometry}
+\usepackage[colorlinks,citecolor=blue,bookmarksnumbered]{hyperref}
+\usepackage{url}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{xcolor}
+\usepackage{colortbl}
+\usepackage{amsmath}
+\usepackage{amssymb}
+
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{5.5pt}
+
+% standard deviations: two sizes down, grey, in parentheses (as in the peer paper)
+\newcommand{\sd}[1]{{\footnotesize\color{black!60}(#1)}}
+
+% Labels that live in the peer paper. In the full paper these resolve to the
+% peer's own sections, algorithms and tables; here they are stubbed with the
+% numbers they carry in peer_paper_iclr2027.tex.
+\makeatletter
+\newcommand{\peerlabel}[2]{\@namedef{r@#1}{{#2}{}{}{Doc-Start}{}}}
+\makeatother
+\peerlabel{sec:remo}{3}
+\peerlabel{sec:setup}{4.1}
+\peerlabel{sec:finding2}{4.3}
+\peerlabel{sec:finding3}{4.4}
+\peerlabel{sec:autogov-bridge}{5.1}
+\peerlabel{sec:autogov-eval}{5.3}
+\peerlabel{alg:remo}{1}
+\peerlabel{alg:autogov}{2}
+\peerlabel{tab:financegym}{1}
+\peerlabel{tab:ablation-k}{2}
+\peerlabel{app:memory-check}{E}
+
+\begin{document}
+
+{\small\itshape Draft for ``Governing Agent Self-Improvement Across Timescales'': a subsection to follow Section~5.3 (AutoGovern results) and an appendix section. References to Sections 3 to 5, Finding~1, Algorithms 1 and 2, Tables~1 and~2 and Appendix~E point to the peer paper.\par}
+
+% place the subsection after 5.3 and the table after the peer's Tables 1-4
+\setcounter{section}{5}
+\setcounter{subsection}{3}
+\setcounter{table}{4}
+\input{finance_section_short}
+
+\clearpage
+\appendix
+\input{finance_appendix}
+
+\end{document}
