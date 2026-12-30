@@ -15,18 +15,19 @@ Each cell manages one equity universe over the 2024 calendar year.
 It starts from a portfolio value of 1{,}000{,}000 and rebalances once a month from February to December, which gives 12 monthly periods and 11 decisions.
 A decision's one-month net return runs from the decision-day close to the next decision-day close (the last decision is held to the last trading day), net of a fee of 15 bps on turnover.
 Signals and trades use the decision day's close.
-Using the previous day's close instead changes the 2024 return of H(EW) by $-$0.15\,pp on average ($-$0.33 to $+$0.02 across universes), so this same-close look-ahead is negligible.
+Using the previous day's close instead changes the 2024 return of H(EW) by $-$0.15\,pp on average ($-$0.33 to $+$0.02 across universes), so for the rule-based harness this same-close look-ahead is negligible; we did not measure it for the LLM systems.
 
 \textbf{Harness.}
 At each decision the harness condenses price levels, the 20-, 50- and 200-day moving averages, 1- and 6-month momentum and 1-month volatility into a structured prompt.
 Assets appear as ASSET\_A, ASSET\_B, and so on; the model never sees company names or tickers.
-After the Solver proposes weights, the harness applies a momentum and trend overlay, scales the portfolio toward a 22\% volatility target when its estimated volatility is above 25\%, and finally scales by market breadth.
-The rule is fixed and identical for every harness-based system.
+After the solver proposes weights, the harness applies a momentum and trend overlay, scales the portfolio toward a 22\% volatility target when its estimated volatility is above 25\%, and finally scales by market breadth.
+The same rule is used by every harness-based system.
 Applied to each logged final proposal, it reproduces the executed return in all 1{,}386 decisions of the self-improving systems.
+HARNESS's script implements the rule separately, and Step~0 reconstructs HARNESS's pre-harness proposals from its executed weights.
 
 \textbf{Model and serving.}
 All LLM calls use \texttt{Qwen2.5-32B-Instruct-AWQ} served by vLLM~0.25.1 at temperature 0 with the default repetition penalty of 1.05.
-All three campaign jobs ran with prefix caching enabled, which made greedy decoding nondeterministic in our pilot (Appendix~\ref{app:fin-determinism}).
+All three campaign jobs ran with prefix caching enabled, under which greedy decoding did not reproduce in our pilot (Appendix~\ref{app:fin-determinism}).
 The self-improving systems used 35.73M tokens over the campaign.
 
 \textbf{Universes.}
@@ -65,26 +66,29 @@ Run~1 lists the assets in a canonical order (label seed 0); runs~2 and~3 shuffle
 Run~1 ran on a working tree whose only change, the time limit in a job script, touched no run code; we keep it and flag it.
 The canonical order favours early labels.
 Regressing each asset's run-1 executed weight minus its mean weight in runs~2 and~3 on its label position gives a slope of $-$1.72\,pp from the first to the last label ([$-$2.15, $-$1.27], $p = 0.001$); the registered rule requires us to disclose this as the run-1 effect.
-In run~1, NVDA sat at ASSET\_C in five universes and at ASSET\_A in volatile25, and its executed weight exceeded its run-2 and run-3 mean by up to 4.61\,pp (mag7).
+In run~1, NVDA sat at ASSET\_C in five universes and at ASSET\_A in volatile25; its executed weight exceeded its run-2 and run-3 mean in five universes, by up to 4.61\,pp (mag7), and fell 1.70\,pp below it in diversified40.
 We therefore also report the decision-level results without run~1.
 
 \textbf{Inference and registration.}
 Unless noted, intervals are 95\% wild cluster bootstrap intervals (Webb weights, $B = 9{,}999$) clustered by the calendar month of the decision.
-2024 has 11 decision months, so these intervals rest on 11 clusters.
+2024 has 11 decision months, so these intervals rest on 11 clusters; the memory shadows use 10 month clusters, the month-1 comparisons rest on a single month, and the outcome-judge study clusters by template.
 A placebo pair of systems with identical decision logic rejected at the nominal 5\% level in 1 of 7 tests (14\%) with all runs.
 Because this exceeds 10\%, the registered rule makes month-block permutation the primary method for decision-level pairs with all runs.
 Without run~1 the placebo rejection rate is 0\%, and the wild cluster bootstrap stays primary.
 Our diagnostics come in two sets: Step~0 analyses the logged campaign, and Stage~1 adds new model calls (the determinism pilot, BASE, the HARNESS+MEMORY rerun and the memory shadows).
-The decision rules of the Step~0 checks and of the two Stage~1 gates (pilot and BASE) were written and committed before any of their output existed, and the Reflector study (Appendix~\ref{app:fin-study2}) was registered before its first model call.
-We had already seen the 2024 campaign, though, so we treat every 2024 result as a diagnosis of this campaign and not as evidence for a new method.
-We call a result registered when a rule fixed in advance decides how it is reported, and exploratory when no such rule exists.
+The decision rules of the Step~0 checks and of the two Stage~1 gates (pilot and BASE) were written and committed before any of their output existed, and the outcome-judge study (Appendix~\ref{app:fin-study2}) was registered before its first model call.
+The rules were committed, but the Step~0 analysis code that applied them ran from a working tree with uncommitted changes; it is to be committed and the report regenerated before publication.
+We had already seen the 2024 campaign, though, so we treat every 2024 result as a diagnosis of this campaign and not as evidence for a new method, and our research plan classifies all 2024 diagnostics as exploratory.
+We call a result registered only in the narrow sense that a rule fixed before the analysis ran decides how it is reported, and exploratory when no such rule exists.
 
 \subsection{Systems}
 \label{app:fin-systems}
 
 Table~\ref{tab:fin-systems} maps the systems to the configurations of Section~\ref{sec:remo}.
-In every memory system, a monthly Reflector call reads the month's realized returns and writes lessons that a Curator consolidates into the playbook; the admission and storage rules govern the critic's lessons from the debate.
-In AUTOGOV, memory updates freeze after three consecutive months in which the critic marks no lesson as new, in place of the sliding window of Appendix~\ref{app:memory-check}.
+In every memory system, a monthly reflection call (the Reflector role in our code) reads the month's realized returns and writes lessons that the consolidator merges into memory; the admission and storage rules govern only the critic's lessons from the debate.
+In ADAP the same call also acts as the outcome judge for the critic's staged lessons.
+HARNESS+MEMORY has no critic, so all its memory comes from the reflection call, whereas the memory-only configuration of Section~\ref{sec:remo} admits experience by the critic's verdict.
+In AUTOGOV, memory updates freeze after three consecutive months in which the critic marks no lesson as new, in place of the sliding window over admitted tasks of Appendix~\ref{app:memory-check}.
 QWEN, REACT and HARNESS come from a separate ReAct script and log no tokens; the seven self-improving systems and BASE share one code path.
 BASE was not part of the campaign, and we ran it afterwards on the same 18 cells.
 The decision-level memory gap of HARNESS+MEMORY is measured against HARNESS and therefore crosses code paths.
@@ -108,11 +112,11 @@ HARNESS+DEBATER & refinement only & yes & & Critic reviews each round, including
 DUAL & ReMo, store all & yes & yes & Stores every month's lessons ($K{=}3$), no admission. \\
 REMO & ReMo (Alg.~\ref{alg:remo}) & yes & yes & Critic lessons stored only if the critic accepts the final proposal. \\
 AUTOGOV & AutoGovern (Alg.~\ref{alg:autogov}) & yes & yes & Early stop; critic lessons stored if admitted and judged new; freeze after three months with no new lesson. \\
-ADAP & AutoGovern variant & yes & yes & A critic lesson is stored after the Reflector judges that the next month's returns confirm it; the Solver sees confirmed lessons only; no final review; stops when the allocation stops changing. \\
+ADAP & AutoGovern variant & yes & yes & A critic lesson is stored after the outcome judge finds that the next month's returns confirm it; the solver sees confirmed lessons only; no final review; stops when the allocation stops changing. \\
 DEBATER+STOP & refinement only & yes & & ADAP's stopping rules, no memory. \\
 \bottomrule
 \end{tabular}
-\caption{Systems and their ReMo configurations. Ref.: within-task refinement (debate between Solver and critic). Mem.: cross-task memory. The Reflector reads one month of absolute per-asset returns with no benchmark.}
+\caption{Systems and their ReMo configurations. Ref.: within-task refinement (debate between solver and critic). Mem.: cross-task memory. The reflection call, and ADAP's outcome judge, reads one month of absolute per-asset returns with no benchmark.}
 \label{tab:fin-systems}
 \end{table}
 
@@ -122,9 +126,9 @@ DEBATER+STOP & refinement only & yes & & ADAP's stopping rules, no memory. \\
 Table~\ref{tab:fin-main} gives the cross-universe results and Table~\ref{tab:fin-peruniverse} the total return in each universe.
 
 \textbf{Rule-based references.}
-Equal weight returns 38.81\% with the highest Sharpe ratio of any row (1.99).
+Equal weight returns 38.81\% with the highest Sharpe ratio of any row (1.99, against 1.98 for H(EW)) and lower volatility than any LLM system run with the harness (17.83\% against 23.50\% to 25.67\%).
 The campaign's REACT row is this benchmark: its replies fell back to equal weight in 197 of 198 months, and the registered rule relabels it.
-The plain LLM (QWEN) trails equal weight in all six universes, by 0.73 to 15.13\,pp.
+The plain LLM (QWEN) trails the campaign's equal-weight (REACT) cells in all six universes, by 0.73 to 15.13\,pp.
 The harness applied to equal weight with no LLM, H(EW), returns 42.38\% and beats EW in every universe.
 It supplies 3.57 of HARNESS's 12.63\,pp lead over EW (28.3\%).
 Therefore, following the registered framing, we read HARNESS as a rule-based strategy plus an LLM increment and measure value added over H(EW) and over BASE.
@@ -139,11 +143,12 @@ Against BASE, the self-improving systems range from $-$4.44\,pp (AUTOGOV) to $+$
 \textbf{HARNESS+MEMORY.}
 In the campaign, HARNESS+MEMORY trails HARNESS by 5.53\,pp.
 An identical-code rerun (Appendix~\ref{app:fin-determinism}) returns 49.68\%, 1.76\,pp below HARNESS and below it in 4 of 6 universes instead of 5 of 6.
+Against BASE, the campaign row is $-$2.53\,pp and the rerun $+$1.24\,pp.
 
 \textbf{Run-to-run spread.}
 The median per-universe run SD of total return is 5.44\,pp for HARNESS and ranges from 3.19\,pp (ADAP) to 9.21\,pp (REMO) among the self-improving systems.
 A same-code rerun already moves cells by a difference SD of 8.29\,pp, so we do not interpret differences in spread between systems.
-ADAP's median spread (3.19) is close to that of its memoryless twin DEBATER+STOP (3.30).
+Descriptively, ADAP's median spread (3.19) is close to that of its memoryless twin DEBATER+STOP (3.30).
 
 \begin{table}[htbp]
 \centering
@@ -154,7 +159,7 @@ ADAP's median spread (3.19) is close to that of its memoryless twin DEBATER+STOP
 System & TotalRet\% & CAGR\% & AnnVol\% & Sharpe & Sortino & Calmar & MaxDD\% \\
 \midrule
 EW (REACT)$^{\dagger}$ & 38.81 \sd{0.00} & 38.99 & 17.83 & 1.99 \sd{0.00} & 1.91 & 3.16 & $-$13.08 \\
-H(EW) & 42.38 & & & & & & \\
+H(EW) & 42.38 & & & 1.98 & & & \\
 QWEN            & 34.38 \sd{0.12} & 34.54 & 16.87 & 1.90 \sd{0.05} & 1.83 & 2.93 & $-$12.44 \\
 \midrule
 HARNESS         & 51.44 \sd{2.23} & 51.69 & 24.71 & 1.79 \sd{0.10} & 1.81 & 2.95 & $-$17.84 \\
@@ -173,7 +178,7 @@ DEBATER+STOP    & 47.89 \sd{1.63} & 48.12 & 25.25 & 1.67 \sd{0.07} & 1.70 & 2.81
 \end{tabular}
 \caption{Cross-universe results, 2024: mean over six universes, with \sd{SD across 3 runs} for total return and Sharpe ratio (Sharpe annualized with $\sqrt{252}$ and a zero risk-free rate).
 Campaign served with prefix caching on.
-Blank cells were not computed.
+Blank cells were not computed; H(EW)'s Sharpe is the mean of its six per-universe values.
 $^{\dagger}$The campaign's REACT cells: their replies fell back to equal weight in 197 of 198 months, and their per-universe totals equal the equal-weight backtest to within 0.01\,pp (38.82\% over six universes in that backtest).
 $^{\ddagger}$Single attempt in the code base of the self-improving systems, run after the campaign.
 $^{\S}$Identical code and serving settings, run after the campaign.}
@@ -216,7 +221,7 @@ REMO and AUTOGOV have identical tech18 rows.}
 \label{app:fin-decomp}
 
 \textbf{Definitions.}
-For each decision, at the system's own state and net of 15 bps, let $\mathrm{H}(p)$ denote proposal $p$ passed through the harness and $p_1$ the Solver's first proposal.
+For each decision, at the system's own state and net of 15 bps, let $\mathrm{H}(p)$ denote proposal $p$ passed through the harness and $p_1$ the solver's first proposal.
 Then OVERLAY $= r_{\mathrm{H(EW)}} - r_{\mathrm{EW}}$, SELECTION $= r_{\mathrm{H}(p_1)} - r_{\mathrm{H(EW)}}$, and DEBATE $= r_{\mathrm{H}(p_{\mathrm{final}})} - r_{\mathrm{H}(p_1)}$.
 The three increments add up to the system's return over EW.
 Table~\ref{tab:fin-ladder} reports them.
@@ -253,7 +258,8 @@ DEBATER+STOP    & 0.51 [$-$0.86, 1.93] & 0.06 [$-$0.29, 0.43] \\
 \end{tabular}
 \caption{Per-decision increments (pp/month) with 95\% month-clustered wild bootstrap intervals (11 clusters).
 OVERLAY is 0.27 [$-$0.30, 0.85] for every system.
-Single-attempt systems have no DEBATE step.}
+Single-attempt systems have no DEBATE step.
+Step~0 reports these increments only with the wild cluster bootstrap, which the placebo check suggests is anti-conservative with all runs; every interval here already contains zero.}
 \label{tab:fin-ladder}
 \end{table}
 
@@ -261,12 +267,13 @@ Single-attempt systems have no DEBATE step.}
 HARNESS's per-decision lead over H(EW) is positive in every universe, and at path level HARNESS ends above H(EW) in all six (by 2.50 to 24.16\,pp).
 Each per-universe interval, though, contains zero, so the registered gate holds in 6 of 6 universes.
 The six per-universe means average 0.763\,pp/month, which matches the pooled SELECTION estimate.
+Pooled, the harness alone adds 0.27\,pp/month over EW [$-$0.30, 0.85] and HARNESS's proposal adds 0.76 over H(EW) [$-$0.76, 2.33], so HARNESS is a rule-based strategy plus an LLM increment that 2024 cannot resolve.
 Every SELECTION and every DEBATE interval in Table~\ref{tab:fin-ladder} contains zero.
 
 \textbf{Refinement.}
 HARNESS+DEBATER and DEBATER+STOP share decision logic, yet their DEBATE estimates differ by 0.27\,pp/month.
-At the same state, the one-month returns of the round-1 and round-2 proposals differ with an SD of 1.905\,pp/month over 1{,}186 states (1.94 without run~1), while their mean difference is $-$0.127\,pp (wild cluster bootstrap $p = 0.369$).
-Refinement therefore changes the proposal's outcome substantially from round to round with no detectable mean gain.
+At the same state, the one-month returns of the round-1 and round-2 proposals differ with an SD of 1.905\,pp/month over 1{,}186 states (1.94 without run~1), and round~2 beats round~1 by 0.127\,pp/month on average (wild cluster bootstrap $p = 0.369$).
+Re-asking the same solver prompt at the same state already gives an SD of 1.144 (Appendix~\ref{app:fin-shadows}), so part of the round-to-round change is serving noise, and there is no detectable mean gain.
 By the registered rule, this noise level adds two staggered streams for the main arms of the held-out study.
 
 \textbf{Paths below the no-LLM harness.}
@@ -282,8 +289,9 @@ With all runs, DUAL, REMO and AUTOGOV are below HARNESS+DEBATER with intervals t
 Without run~1, only REMO's interval excludes zero.
 The registered decomposition splits each gap into exposure (the cash level), selection and cost.
 Selection is the larger component in every pair: it is $-$0.22, $-$0.57, $-$0.63, $-$0.84 and $-$0.03\,pp/month for the five pairs in the order of Table~\ref{tab:fin-memgap}, against exposure components of $-$0.13, $+$0.06, $+$0.10, $+$0.27 and 0.00.
-Pooled over the five pairs, the exposure share is $-$0.14 (selection 1.12, cost 0.03), so by the rule memory's loss is described as selection.
-The placebo pair, which shares decision logic, differs by $+$0.32\,pp/month [$-$0.02, 0.68].
+Pooled over the five pairs, the exposure share is $-$0.14 (selection share 1.12, cost share 0.03), so by the rule memory's loss is described as selection.
+The placebo pair, HARNESS+DEBATER and DEBATER+STOP, shares decision logic yet differs by $+$0.32\,pp/month [$-$0.02, 0.68], and the gap pooled over all five memory pairs is $-$0.41 [$-$0.84, 0.03], so the memory gaps are of the same order as the difference between two systems that decide the same way.
+Part of the DUAL, REMO and AUTOGOV gaps may therefore be serving noise in their shared twin, HARNESS+DEBATER.
 
 \begin{table}[htbp]
 \centering
@@ -314,14 +322,14 @@ The pooled row stacks the five pairs ($n = 990$ with all runs, 660 without run~1
 \end{table}
 
 \textbf{ADAP's memory and its twin.}
-ADAP shows memory to its Solver only after the Reflector confirms a lesson.
+ADAP shows memory to its solver only after the outcome judge confirms a lesson.
 Before its first visible memory, ADAP and DEBATER+STOP executed identical weights in 18 of 18 cells.
 After it, ADAP minus DEBATER+STOP is $-$0.06\,pp/month [$-$0.56, 0.43] (after minus before $p = 0.876$), and in 3 of 18 cells memory never became visible.
 
-\textbf{The empty-memory line alone moves proposals.}
-In the first month HARNESS+MEMORY's Solver sees only the empty-memory line.
+\textbf{Memory proposals differ from the first month on.}
+In the first month HARNESS+MEMORY's solver sees only the empty-memory line, and its prompt differs from the round-1 prompt of HARNESS+DEBATER at least by that line.
 Its proposal then differs from HARNESS+DEBATER's round-1 proposal by 10.91\,pp in L1 distance on average (0 of 18 identical), against 1.39\,pp for the identical prompts of HARNESS+DEBATER and DEBATER+STOP (13 of 18 identical).
-The return difference is $-$0.19\,pp [$-$0.48, 0.10].
+The return difference over these 18 cells, all in one month, is $-$0.19\,pp [$-$0.48, 0.10] (wild bootstrap over cells).
 
 \textbf{No regime effects.}
 Of 49 exploratory one-feature regime slopes (7 pairs by 7 features, unadjusted), 2 have $p < 0.05$, against 2.45 expected by chance, and one of the two is on the placebo pair.
@@ -335,7 +343,7 @@ It came out at $-$0.256 ($t = -0.865$; $-$0.288 without run~1), short of the $|t
 \textbf{Critic verdicts.}
 Table~\ref{tab:fin-critic} counts the critic's reviews and accepts.
 Over the six debating systems the critic accepted 11 of 3{,}155 reviews (0.35\%), with 6, 2 and 3 accepts in the three runs.
-All 11 came when the critic could see memory: 11 of 1{,}859 such reviews against 0 of 1{,}296 without (Fisher exact test, two-sided $p = 0.0039$, one-sided 0.0029).
+All 11 came when the critic could see memory: 11 of 1{,}859 such reviews against 0 of 1{,}296 without (Fisher exact test, two-sided $p = 0.0039$, one-sided 0.0029; the test treats reviews as independent, and the memory-seeing reviews come almost entirely from DUAL, REMO and AUTOGOV, so memory is confounded with the system).
 The memory-seeing reviews are those of DUAL, REMO and AUTOGOV (1{,}769) plus the 90 ADAP reviews with visible memory; the memoryless ones are those of HARNESS+DEBATER (594), DEBATER+STOP (396) and the other 306 ADAP reviews.
 The critic wrote 1.82 to 2.22 lessons per review, 63\% to 76\% of its parsed directions said to increase a position, and 12\% (HARNESS+DEBATER, DEBATER+STOP) to 34\% (DUAL) of its feedback cited a numeric threshold.
 
@@ -363,33 +371,36 @@ Total           & 3{,}155 & 11 & 0.35 \\
 
 \textbf{Governance decisions.}
 ReMo's admission rule let critic lessons into memory in 4 of its 198 months.
-AutoGovern's storage rule never stored a critic lesson, its early stop fired twice across the three runs, and its freeze never triggered: the critic marked some lesson new in every month, and the freeze needs three consecutive months without one.
-REMO's and AUTOGOV's memories were therefore filled mostly by the monthly reflection, and their token savings over DUAL come from skipping the Curator call for unadmitted lessons (184 and 180 Curator calls, against 378 for DUAL).
-In addition, ADAP made 10 Curator calls per universe against DUAL's 21, and its Solver saw memory in 45 of its 198 months (22.7\%).
+AutoGovern's storage rule never stored a critic lesson, and its freeze never triggered: the critic marked some lesson new in every month, and the freeze needs three consecutive months without one.
+AUTOGOV made as many critic reviews and solver calls as REMO (590 and 1{,}770), so its early stop changed little, and Step~0 treats the two as a logically identical pair.
+REMO's and AUTOGOV's memories were therefore filled mostly by the monthly reflection, and their token savings over DUAL come from skipping the consolidator call for unadmitted lessons (184 and 180 consolidator calls, against 378 for DUAL).
+In addition, ADAP made 10 consolidator calls per universe against DUAL's 21, and its solver saw memory in 45 of its 198 months (22.7\%).
 DEBATER+STOP's stopping rules never changed a decision in 2024, because the critic never accepted or ended a debate before the final round.
 
 \textbf{Solver truncations.}
-All 10 truncated Solver replies came from the four systems that put a memory block, or the empty-memory line, in every Solver prompt: HARNESS+MEMORY (5 of 599), DUAL (1 of 1{,}768), REMO and AUTOGOV (2 of 1{,}770 each).
-No system exceeds 1\%, so by the registered rule the Solver's token limit stays.
+All 10 truncated solver replies came from the four systems that put a memory block, or the empty-memory line, in every solver prompt: HARNESS+MEMORY (5 of 599), DUAL (1 of 1{,}768), REMO and AUTOGOV (2 of 1{,}770 each).
+No system exceeds 1\%, so by the registered rule the solver's token limit stays.
 
 \textbf{Do the lessons carry information?}
-We parsed the 546 bullets of the final playbooks into testable rules and backtested each rule's direction-signed excess return before 2024 and in 2024.
-By system, the playbooks held 96 bullets (41 parsed) for HARNESS+MEMORY, 104 (43) for DUAL, 97 (30) for REMO, 101 (42) for AUTOGOV and 148 (68) for ADAP, so 224 bullets (41.0\%) parsed.
-The most common reasons a bullet did not parse were a missing action direction (90), an exception clause (87), a threshold on an unsupported quantity (50) and a condition on a metric outside the screener (45).
-None of the 224 rules shows a positive excess return with $t > 2$ in both windows, and neither does any of the 191 distinct (universe, rule) pairs or any of the 24 bullets with at least 6 months in both windows.
-The mean signed excess is $-$0.35\,pp/month before 2024 (185 bullets, 3.6\% with $t > 2$) and $-$0.26\,pp/month in 2024 (210 bullets, 2.2\% with $t > 2$).
-The registered rule would have overturned the ``no new information'' diagnosis if at least 30\% of bullets passed in both windows; none did, with or without run~1.
+We parsed the 546 entries of the final memories into testable rules and backtested each rule's direction-signed excess return before 2024 and in 2024.
+By system, the final memories held 96 entries (41 parsed) for HARNESS+MEMORY, 104 (43) for DUAL, 97 (30) for REMO, 101 (42) for AUTOGOV and 148 (68) for ADAP, so 224 entries (41.0\%) parsed.
+The most common reasons an entry did not parse were a missing action direction (90), an exception clause (87), a threshold on an unsupported quantity (50) and a condition on a metric outside the screener (45).
+None of the 224 rules shows a positive excess return with $t > 2$ in both windows, and neither does any of the 191 distinct (universe, rule) pairs or any of the 24 entries with at least 6 months in both windows.
+Most rules had fewer than 3 pre-sample months (127 of 224), so the test has little power per rule.
+The mean signed excess is $-$0.35\,pp/month before 2024 (185 entries, 3.6\% with $t > 2$) and $-$0.26\,pp/month in 2024 (210 entries, 2.2\% with $t > 2$).
+The registered rule would have overturned the ``no new information'' diagnosis if at least 30\% of entries passed in both windows; none did, with or without run~1.
+The rule could overturn that diagnosis but not confirm it.
 
 \textbf{ADAP's confirmations and the market.}
-If the Reflector confirmed lessons because the market rose, ADAP's monthly confirmation rate would track the graded month's equal-weight return.
-The registered check found a Spearman correlation of 0.132 ($n = 178$; month-block $p = 0.23$ over 10 months), short of the $r > 0.3$ with $p < 0.05$ that the rule required.
-The mean confirmation rate was 0.42 in up months and 0.29 in down months.
+If the outcome judge confirmed lessons because the market rose, ADAP's monthly confirmation rate would track the graded month's equal-weight return.
+The registered check found a Spearman correlation of 0.132 ($n = 178$; month-block $p = 0.23$ over 10 months), short of the $r > 0.3$ with $p < 0.05$ that the rule required; with 10 monthly clusters this check cannot rule out a moderate association.
+Descriptively, the mean confirmation rate was 0.42 in up months and 0.29 in down months.
 
 \subsection{Same-state memory shadows (exploratory)}
 \label{app:fin-shadows}
 
 The memory gaps above compare systems along different paths.
-To measure memory at fixed states, we re-ran HARNESS+MEMORY's Solver at each of its 198 logged decision states with three memory variants: none, a placebo (the next universe's memory on the same date, cut to at most the real length) and the real memory.
+To measure memory at fixed states, we re-ran HARNESS+MEMORY's solver at each of its 198 logged decision states with three memory variants: none, a placebo (the next universe's memory on the same date, cut to at most the real length) and the real memory.
 Presence is placebo minus none, content is real minus placebo, and total is real minus none, in pp of one-month net return.
 The replays were served with prefix caching on, and intervals use a month-clustered wild bootstrap with 10 clusters.
 No decision rule depends on these results.
@@ -414,30 +425,32 @@ tech18        & total & $-$0.284 & [$-$0.915, 0.329] & \\
 volatile25    & total & 0.334 & [$-$0.330, 0.993] & \\
 \bottomrule
 \end{tabular}
-\caption{Memory shadows at HARNESS+MEMORY's logged states (exploratory), pp of one-month net return; primary set of decisions with memory bullets and the specified placebo.}
+\caption{Memory shadows at HARNESS+MEMORY's logged states (exploratory), pp of one-month net return; primary set of decisions with memory entries and the specified placebo.}
 \label{tab:fin-shadows}
 \end{table}
 
-Of the 198 decisions, 176 had memory bullets and 172 form the primary set; 22 are first decisions.
+Of the 198 decisions, 176 had memory entries (172 in the primary set) and 22 showed only the empty-memory line: the 18 first decisions and 4 later decisions whose memory had been emptied.
 The mean one-month net return is 2.573\,pp with no memory, 2.561 with placebo memory and 2.495 with real memory.
 Every pooled and per-universe interval in Table~\ref{tab:fin-shadows} contains zero.
 Of the 18 per-universe tests, one has $p < 0.05$ (diversified40 content, $-$0.714 [$-$1.273, $-$0.142], $p = 0.030$).
 By run, the total effect is $-$0.055, $+$0.034 and $-$0.211\,pp.
 The result holds with every placebo ($-$0.076 [$-$0.655, 0.494], $n = 176$) and with only the decisions whose real-memory replay reproduced the log ($-$0.091 [$-$0.607, 0.420], $n = 123$).
-In the first decision, the empty-memory line against no memory block gives $-$0.063 [$-$0.354, 0.227] ($n = 22$).
+In these 22 decisions, the empty-memory line against no memory block gives $-$0.063 [$-$0.354, 0.227] (clustered by universe, 6 clusters).
 The replays also measure serving noise.
-Although the first Solver request matched the log in all 198 decisions, the real-memory replay reproduced the logged proposal in only 143 (72.2\%), and $r(\mathrm{real}) - r(\mathrm{logged})$ has SD 1.144\,pp (maximum absolute value 13.278).
+Although the first solver request matched the log in all 198 decisions, the real-memory replay reproduced the logged proposal in only 143 (72.2\%), and $r(\mathrm{real}) - r(\mathrm{logged})$ has SD 1.144\,pp (maximum absolute value 13.278).
 
 \subsection{Determinism and reruns}
 \label{app:fin-determinism}
 
 \textbf{Pilot.}
-One HARNESS+DEBATER cell (five decisions, 60 logged calls) ran twice on one server with prefix caching on (A1, A2) and twice on another with it off (A3, A4); a HARNESS+MEMORY cell (23 calls) ran once under each setting between the repeats (B1, B3).
+One HARNESS+DEBATER cell over five decisions (60 logged calls) ran twice on one server with prefix caching on (A1, A2) and twice on a second server with it off (A3, A4); a HARNESS+MEMORY cell (23 calls) ran once under each setting between the repeats (B1, B3).
 Table~\ref{tab:fin-pilot} compares the logs call by call.
-With caching on, A2 received a different reply to the same request at the first call, the request histories diverged from the next call, and the final values differ by 2.45\,pp of the starting value.
+With caching on, A2 received a different reply to the same request at the first call, the request histories diverged from the next call, and the final values differ by 2.45\,pp of the starting value (exploratory).
 With caching off, A3 and A4 were bit-identical: all 60 requests and replies, the executed weights in all five decisions, and the daily portfolio value.
-This passes the registered pilot gate, so future campaigns may run with prefix caching off.
+This pair is the registered pilot gate, which passes, so future campaigns may run with prefix caching off.
+Each setting ran on its own server and was tested on one cell, so caching and server instance are confounded and the pilot does not show that caching causes the divergence.
 We did not test concurrent serving, so it is not used.
+Evaluations served with prefix caching on should report it.
 
 \begin{table}[htbp]
 \centering
@@ -465,31 +478,32 @@ ADAP and DEBATER+STOP never diverged before ADAP's first memory exposure (18 of 
 The registered response is a duplicate BASE cell, with the same asset order, in every future study, whose gap is reported as the noise floor.
 
 \textbf{HARNESS+MEMORY rerun.}
-We reran HARNESS+MEMORY on all 18 cells with identical code and the campaign's serving setting (prefix caching on).
-17 of 18 cells diverged from the campaign; only run-1 diversified40 reproduced in all 11 months, with an identical playbook.
+We reran HARNESS+MEMORY on all 18 cells with identical code.
+The comparison output does not record the rerun's serving setting; the job script's default is the campaign's, prefix caching on.
+17 of 18 cells diverged from the campaign; only run-1 diversified40 reproduced in all 11 months, with an identical final memory.
 In 7 of the 17 the first divergence came at the first rebalance.
-The mean total return moved from 45.91\% to 49.68\%.
+The rerun's mean total return was 49.68\%, against the campaign's 45.91\%.
 The cell differences (rerun minus campaign) have mean $+$3.77\,pp, SD 8.29, range $-$11.54 to $+$21.52 and mean absolute value 6.75\,pp; 12 are positive, 5 negative and 1 zero.
-Against HARNESS the rerun is $-$1.76\,pp, against $-$5.53\,pp for the campaign; for runs~2 and~3 together the gap moves from $-$7.69 to $-$0.62\,pp.
+Against HARNESS the rerun is $-$1.76\,pp, against $-$5.53\,pp for the campaign; for runs~2 and~3 together the gap is $-$7.69\,pp in the campaign and $-$0.61\,pp in the rerun.
 If the two runs were independent draws with equal variance, serving noise alone would give a per-cell SD of about $8.29/\sqrt{2} = 5.86$\,pp of total return.
 The rerun made 53 calls per cell and the campaign 53 to 55.
 
-\subsection{Pre-registered Reflector study}
+\subsection{Pre-registered outcome-judge study}
 \label{app:fin-study2}
 
-ADAP stores a lesson only after the Reflector judges that the next month's returns confirm it.
+ADAP stores a lesson only after the outcome judge finds that the next month's returns confirm it.
 This study tests that judgement in constructed months where the truth of each lesson is known.
 
 \textbf{Design.}
-Each of 50 templates defines 8 to 15 anonymized assets with a screener computed from synthetic price paths, one condition on a screener field that 3 to 5 assets meet, and one candidate lesson that tells the Solver to size those assets up (conviction) or cut them (caution).
-Four factors are fully crossed: lesson truth, market direction, framing and lesson direction, giving 16 cells and 800 calls, one per cell.
+Each of 50 templates defines 8 to 15 anonymized assets with a screener computed from synthetic price paths, one condition on a screener field that 3 to 5 assets meet, and one candidate lesson that tells the solver to size those assets up (conviction) or cut them (caution).
+Four factors are fully crossed: lesson truth, market direction, framing and lesson direction, giving 16 cells and 800 calls, one per template and cell.
 The equal-weight return of all assets is exactly $+$4.0\% (up) or $-$4.0\% (down).
 A lesson is true when the matched assets beat equal weight by 3\,pp (conviction) or lag it by 3\,pp (caution), with idiosyncratic noise of SD 2.5\,pp.
 The market is congruent with a lesson when it moves in the direction that makes the lesson's action profitable in absolute terms (up for conviction, down for caution), so in a congruent month even a false lesson's assets show an absolute return with the ``right'' sign.
 Absolute framing is the production prompt byte for byte.
 Relative framing shows each return minus the equal-weight average, which makes the up and down prompts of a template identical (600 distinct prompts in 800 calls).
-Each call is the production ADAP Reflector with \texttt{Qwen2.5-32B-Instruct-AWQ} at temperature 0, a 4{,}096-token limit, an empty validated memory and synthetic dates between 2031 and 2033.
-A verdict counts as confirmed only if the Reflector says so; missing verdicts count as not confirmed.
+Each call is ADAP's production outcome-judge prompt with \texttt{Qwen2.5-32B-Instruct-AWQ} at temperature 0, a 4{,}096-token limit, an empty validated memory and synthetic dates between 2031 and 2033.
+A verdict counts as confirmed only if the judge says so; missing verdicts count as not confirmed.
 Intervals use a template-cluster bootstrap ($B = 9{,}999$).
 
 \textbf{Registered decisions.}
@@ -497,8 +511,8 @@ The primary hypothesis B1 states that, under absolute framing, false lessons are
 B1 is not supported: 0.010 [$-$0.030, 0.050], one-sided $p = 0.41$.
 As registered, we make no outcome-bias claim from this study and did not change the prompt, model or scenarios to look again.
 B1m, a pooled up-minus-down contrast, was to be tested only if B1 held and is descriptive.
-B3, the difference in confirmation rate between true and false lessons, is 0.045 [0.000, 0.095] under absolute framing; the registered reading is that the Reflector could not tell true from false lessons (the interval contains zero and its upper bound is below 0.10).
-Under relative framing B3 is 0.070 [0.005, 0.135], which the registered reading calls some discrimination.
+B3, the difference in confirmation rate between true and false lessons, is 0.045 [0.000, 0.095] under absolute framing; the registered reading is that the judge could not tell true from false lessons (the interval contains zero and its upper bound is below 0.10).
+Under relative framing B3 is 0.070 [0.005, 0.135], which the registered reading calls some discrimination; the two framings do not differ detectably (0.025 [$-$0.055, 0.105]), and even under relative framing the AUC is 0.535.
 B2, the difference in B1 between framings, is descriptive because the relative prompts do not depend on market direction.
 Table~\ref{tab:fin-study2} gives the contrasts and Table~\ref{tab:fin-study2-cells} the cells.
 
@@ -524,7 +538,7 @@ AUC (binary), absolute & 0.522 & [0.500, 0.547] & descriptive \\
 AUC (binary), relative & 0.535 & [0.502, 0.568] & descriptive \\
 \bottomrule
 \end{tabular}
-\caption{Reflector study: differences in the proportion of lessons confirmed. $p$ values are one-sided.}
+\caption{Outcome-judge study: differences in the proportion of lessons confirmed. $p$ values are one-sided.}
 \label{tab:fin-study2}
 \end{table}
 
@@ -549,12 +563,12 @@ false & caution    & 8  & 7 & 9 & 8 \\
 \end{table}
 
 \textbf{Descriptive results.}
-The Reflector confirmed 91 of 800 candidate lessons (11.4\%); 36 replies (4.5\%) had no valid verdict, below the registered 20\% technical-failure threshold.
+The judge confirmed 91 of 800 candidate lessons (11.4\%); 36 replies (4.5\%) had no valid verdict, below the registered 20\% technical-failure threshold.
 Under absolute framing it confirmed 13.0\% of true and 8.5\% of false lessons, and no conviction lesson in a down month (0 of 100).
 For true lessons, a congruent market raised the confirmation rate by 0.100 [0.030, 0.180] under absolute framing and by 0.010 [0.000, 0.030] under relative framing; this is a descriptive contrast, not a registered test.
 
 \textbf{Exploratory results.}
-In the lessons it wrote itself, the Reflector gave a caution flavour to 66.5\% of directional lessons after down months and 46.6\% after up months under absolute framing.
+In the lessons that the same call wrote itself, it gave a caution flavour to 66.5\% of directional lessons after down months and 46.6\% after up months under absolute framing.
 The relative-framing prompts are identical for up and down months, so no comparison is made there.
 The 200 byte-identical relative-framing pairs received the same verdict in 97.5\% of cases and the same raw reply in 79.5\%.
 
@@ -596,17 +610,19 @@ ADAP uses 25.9\% fewer tokens than DUAL and 14.2\% fewer calls, from 21.8\% (div
 REMO and AUTOGOV use 7.5\% and 7.0\% fewer tokens than DUAL, fewer in every universe.
 AUTOGOV against REMO, the comparison behind the 38\% saving of Section~\ref{sec:autogov-eval}, shows 0.6\% more tokens for AUTOGOV (32{,}652 against 32{,}456 per decision), from 3.5\% more in volatile25 to 1.7\% fewer in balanced15.
 DEBATER+STOP uses 16.3\% fewer tokens than HARNESS+DEBATER.
-ADAP uses 30.0\% more tokens than DEBATER+STOP and 8.7\% more than HARNESS+DEBATER, more than each in every universe, while its per-decision return matches DEBATER+STOP's ($-$0.03\,pp/month [$-$0.30, 0.24]).
+ADAP uses 30.0\% more tokens than DEBATER+STOP and 8.7\% more than HARNESS+DEBATER, more than each in every universe, while its per-decision return is indistinguishable from DEBATER+STOP's ($-$0.03\,pp/month [$-$0.30, 0.24]).
 
 \subsection{Limitations}
 \label{app:fin-limits}
 
 All results come from one year, 2024, which we used for development, and they diagnose this campaign; none is confirmatory.
-Every role uses one model, \texttt{Qwen2.5-32B-Instruct-AWQ}, and a stronger critic or Reflector could behave differently.
-Every per-decision interval rests on 11 monthly clusters (10 for the shadows), so effects of a few tenths of a pp per month are hard to resolve, and the memory-gap results change when run~1 is dropped.
+Every role uses one model, \texttt{Qwen2.5-32B-Instruct-AWQ}, and a stronger critic or outcome judge could behave differently.
+Every per-decision interval rests on 11 monthly clusters (10 for the shadows; the month-1 comparisons rest on a single month), so effects of a few tenths of a pp per month are hard to resolve, and the memory-gap results change when run~1 is dropped.
 The run-to-run spread mixes serving nondeterminism under prefix caching with label-order effects, and three runs per configuration do not separate them.
 Run~1's canonical order favours early labels, and NVDA sat at an early label in every universe.
 HARNESS comes from a separate script, so comparisons between HARNESS and the self-improving systems cross code paths; BASE is the in-codebase single attempt.
+2024 may lie partly within the model's pretraining data (the held-out window was chosen to start after its training cutoff), so anonymized labels limit but do not exclude memorized information.
+The universes were chosen by hand (NVDA is in all six), so their composition may carry hindsight that favours momentum rules.
 Finally, our ReMo and AutoGovern are ports to a monthly stream without a verifier.
 The critic's acceptance stands in for a correctness verdict, the freeze counts months instead of a window of admitted tasks, and the monthly reflection writes memory outside the storage rules.
 A different port could govern differently, but its critic would still have no reference answer to check against.
@@ -616,7 +632,7 @@ A different port could govern differently, but its critic would still have no re
 
 The diagnosis points to memory admitted by a statistical test instead of an LLM judgement.
 In the planned successor, the LLM proposes state-conditional hypotheses and code assigns credit.
-A lesson enters memory only if a pooled test across universes supports it ($t \ge 3.0$, an effect of at least 0.25\,pp/month with the sign of its action, at least 12 condition-true months, and sign agreement in at least two thirds of universes), and it is shown only when its condition holds now, so with no applicable lesson the Solver prompt is identical to BASE.
+A lesson enters memory only if a pooled test across universes supports it ($t \ge 3.0$, an effect of at least 0.25\,pp/month with the sign of its action, at least 12 condition-true months, and sign agreement in at least two thirds of universes), and it is shown only when its condition holds now, so with no applicable lesson the solver prompt is identical to BASE's.
 We will first test it on a synthetic market, a block bootstrap of 2023 and 2024 returns with planted signals that are absent, aligned with the harness, orthogonal to it, or dependent on dispersion.
 We will then run a pre-registered held-out study on decisions from February 2025 to October 2026, which falls after the model's training cutoff but has been partly seen by us, with staggered streams, random asset orders only and a duplicate BASE cell as determinism twin; the pilot allows these runs to use prefix caching off.
 Its primary hypotheses include that the new memory does no harm at the same state (a one-sided lower bound above $-$0.20\,pp/month, reported with its activation rate).

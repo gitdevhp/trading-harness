@@ -78,7 +78,7 @@ Peer paper facts the section may cite:
 - F032 [peer] The peer evaluates AutoGovern at K = 3. Source: PEER:735.
 - F033 [peer] FinanceGym with gpt-oss-120b: plain ReAct 18.7, FinanceHarness 31.9, FinanceHarness + ReMo 32.8 (overall score). Source: PEER:414.
 - F034 [peer] Memory admission depends on the critic's verdict, not on ground truth, so incorrectly admitted experience can persist. Source: PEER:331.
-- F035 [peer] On AppWorld the admitted fraction rises from 81.0% at K = 1 to 99.4% at K = 5 while specificity falls from 35.0% to 1.0%. Source: PEER:522.
+- F035 [peer] On AppWorld the admitted fraction rises from 81.0% at K = 1 to 99.4% at K = 5 while specificity falls from 35.0% to 1.0%. The critic is gpt-oss-120b (ReMo with gpt-oss-120b on AppWorld test_normal, Table 2 = tab:ablation-k), and the admitted fraction counts tasks, (TP+FP)/N, after up to K rounds, not individual reviews. Source: PEER:497, 500, 517-522.
 
 Universe profiles (Step 0, 2023 formation window, means over month-start dates before 2024):
 
@@ -206,7 +206,7 @@ Token facts (TEX:316-338, totals in thousands per universe, mean of 3 runs):
 - F135 [registered] 0.5 memory gap, adap-debater_stop: -0.03 [-0.31, 0.24]; exposure -0.00, selection -0.03, cost 0.00; exposure share 0.01. Source: S0:243.
 - F136 [registered] 0.5 pooled over the five pairs: exposure share -0.14, selection 1.12, cost 0.03 (pooled gap sum -406.205 pp). Decision: describe memory's loss as selection (exposure share at most 50%). Source: S0:18, 244.
 - F137 [no decision] 0.5 ADAP first exposure: ADAP - DEBATER+STOP before ADAP's first visible memory 0.00 [0.00, 0.00], after -0.06 [-0.56, 0.43]; after minus before -0.06 [-0.56, 0.43], p = 0.876; executed weights identical before first exposure in 18 of 18 cells; 3 of 18 cells never showed memory. Source: S0:246-249.
-- F138 [no decision] 0.5 month-1 placebo (18 cells, one month): the HARNESS+MEMORY proposal, which saw only the empty-memory line, differs from the HARNESS+DEBATER round-1 proposal by 10.91 pp L1 on average (0 of 18 identical), return difference -0.19 [-0.48, 0.10]; the identical-prompt reference HARNESS+DEBATER vs DEBATER+STOP differs by 1.39 pp L1 (13 of 18 identical), 0.05 [-0.00, 0.10]. Source: S0:251-255.
+- F138 [no decision] 0.5 month-1 placebo (18 cells, one month): the HARNESS+MEMORY proposal, which saw only the empty-memory line, differs from the HARNESS+DEBATER round-1 proposal by 10.91 pp L1 on average (0 of 18 identical), return difference -0.19 [-0.48, 0.10] (wild bootstrap clustered by the 18 (run, universe) cells, all in one month: CODE research/step0/memory_mechanism.py:263 with ladder.py:261); the identical-prompt reference HARNESS+DEBATER vs DEBATER+STOP differs by 1.39 pp L1 (13 of 18 identical), 0.05 [-0.00, 0.10]. Source: S0:251-255.
 - F139 [no decision] 0.5 critic reviews and accepts: HARNESS+DEBATER 594 and 0; DEBATER+STOP 396 and 0; DUAL 589 and 4 (0.7%); REMO 590 and 4 (0.7%); AUTOGOV 590 and 3 (0.5%); ADAP 396 and 0. Source: S0:260-265.
 - F140 [no decision] 0.5 Fisher exact test: the critic accepted 11 of 1,859 reviews when it saw memory and 0 of 1,296 when it did not; p = 0.0039. Source: S0:267.
 - F141 [computed] Critic totals: 11 accepts in 3,155 reviews (0.35%), 1,051.7 reviews per run; accept rate when memory was shown 0.59%. computed: `594+396+589+590+590+396 = 3155; 11/3155; 11/1859`.
@@ -262,7 +262,7 @@ HARNESS+MEMORY rerun with identical code (MEMLOG; no decision rule attached):
 - F183 [computed] Mean total return: campaign 45.91% (45.908) vs rerun 49.68% (49.679). Cell differences (rerun minus campaign): mean +3.77 pp, SD 8.29 (ddof 1), min -11.54, max +21.52; 12 positive, 5 negative, 1 zero; mean absolute difference 6.75 pp. computed: `nav/1e6*100-100` per cell from MEMLOG:11-28.
 - F184 [computed] Rerun per-universe means: tech18 42.16, mag7 67.13, balanced15 40.55, sp30 40.96, diversified40 31.50, volatile25 75.76 (campaign: 38.76, 65.13, 38.37, 37.74, 28.25, 67.20). computed: mean over runs of MEMLOG:11-28.
 - F185 [computed] Rerun minus HARNESS by universe: -6.89, -6.63, -3.87, +2.68, -5.62, +9.75 (below HARNESS in 4 of 6; the campaign was below in 5 of 6). Six-universe mean: rerun - HARNESS = -1.76 pp, campaign - HARNESS = -5.53 pp. computed: F184 minus F056.
-- F186 [computed] Memory minus HARNESS by run (HARNESS per run from BASE:48-50): campaign run1 -1.21, run2 -8.09, run3 -7.29; rerun -4.06, -4.91, +3.68. For run2 and run3 together: campaign -7.69, rerun -0.62. computed: per-run means of MEMLOG:11-28 minus 53.53, 51.70, 49.09.
+- F186 [computed] Memory minus HARNESS by run (HARNESS per run from BASE:48-50): campaign run1 -1.21, run2 -8.09, run3 -7.29; rerun -4.06, -4.91, +3.68. For run2 and run3 together: campaign -7.69, rerun -0.61 (corrected from -0.62: rerun run2 46.789, run3 52.774, mean 49.782, minus HARNESS (51.70+49.09)/2 = 50.395 gives -0.613). computed: per-run means of MEMLOG:11-28 minus 53.53, 51.70, 49.09.
 - F187 [computed] Rerun per-universe run SD: 7.81, 0.86, 9.57, 4.45, 9.72, 10.85 (median 8.69); campaign: 6.16, 1.58, 4.57, 13.92, 9.21, 14.86 (median 7.69). computed: SD over runs, MEMLOG:11-28; F057.
 - F188 [computed] Approximation: if the campaign and the rerun are independent draws with equal variance, serving noise alone gives a per-cell SD of about 8.29 / sqrt(2) = 5.86 pp of total return (same code, same label order). computed: `8.294/2**0.5`. State the assumption if used.
 - F189 [descriptive] The rerun made 53 calls per cell; the campaign cells made 53 to 55. Source: MEMLOG:11-28.
@@ -279,13 +279,13 @@ BASE (BASE; registered rule stage1_base, GATES:214-215):
 Memory shadows (SHAD; exploratory, no rule depends on them):
 
 - F196 [exploratory] Design: at HARNESS+MEMORY's logged decision states, the Solver is re-run with no memory, with placebo memory (the next universe's memory on the same date, cut to at most the real length) and with the real memory; presence = placebo - none, content = real - placebo, total = real - none, in pp of one-month net return; served with prefix caching on. Source: SHAD:3-11.
-- F197 [exploratory] Sample: 594 rows, 198 decisions, 176 with memory bullets, 172 in the primary set, 22 first decisions; month-clustered wild bootstrap with 10 clusters. Source: SHAD:7-9, 17-19.
+- F197 [exploratory] Sample: 594 rows, 198 decisions, 176 with memory bullets, 172 in the primary set, and 22 decisions whose solver saw only the empty-memory line: the 18 first decisions plus 4 later decisions whose memory had been emptied (SHAD 'Decisions per cell': 14 cells x 1 + 4 cells x 2 = 22; SHAD:60-62 'not a cell's first decision (memory emptied later): 4'). Month-clustered wild bootstrap with 10 clusters for the main sets. Source: SHAD:7-9, 17-19, 60-62.
 - F198 [exploratory] Pooled, primary set (n = 172): presence -0.012 [-0.311, 0.288], p = 0.931; content -0.066 [-0.455, 0.325], p = 0.878; total -0.078 [-0.669, 0.506], p = 0.891. Source: SHAD:17-19.
 - F199 [exploratory] Mean one-month net return by variant (pp): none 2.573, real 2.495, placebo 2.561. Source: SHAD:21.
 - F200 [exploratory] Per-universe total effect: balanced15 -0.576 [-1.870, 0.708]; diversified40 -0.001 [-0.836, 0.823]; mag7 -0.351 [-0.876, 0.166]; sp30 +0.448 [-0.672, 1.565]; tech18 -0.284 [-0.915, 0.329]; volatile25 +0.334 [-0.330, 0.993]. Every CI contains 0. Source: SHAD:29-44.
 - F201 [exploratory] Of the 18 per-universe tests (3 effects x 6 universes) one has p < 0.05: diversified40 content -0.714 [-1.273, -0.142], p = 0.030. Source: SHAD:27-44.
 - F202 [exploratory] Per-run total effect: run1 -0.055 [-0.853, 0.740]; run2 +0.034 [-0.454, 0.516]; run3 -0.211 [-1.055, 0.638]. Source: SHAD:52, 55, 58.
-- F203 [exploratory] First decision (empty-memory line vs no memory block): -0.063 [-0.354, 0.227], n = 22 (13 positive, 8 negative), 6 universe clusters. Source: SHAD:66.
+- F203 [exploratory] Decisions with only the empty-memory line (18 first decisions plus 4 later ones, F197), empty-memory line vs no memory block: -0.063 [-0.354, 0.227], n = 22 (13 positive, 8 negative), clustered by universe (6 clusters), not by month. Source: SHAD:60-66.
 - F204 [exploratory] Sensitivity: with every placebo (n = 176) total -0.076 [-0.655, 0.494]; only decisions whose real variant reproduced the log (n = 123) total -0.091 [-0.607, 0.420]. Source: SHAD:74, 77.
 - F205 [exploratory] Reproduction of the logged decision by the real-memory replay: proposal equal in 143 of 198 (72.2%); first Solver request identical in 198 of 198; all Solver requests identical in 173 of 198 (87.4%); all Solver replies identical in 132 of 198 (66.7%); r(real) - r(logged) mean -0.125, SD 1.144, max absolute 13.278 pp. Source: SHAD:83-88.
 
@@ -318,9 +318,9 @@ Memory shadows (SHAD; exploratory, no rule depends on them):
 - F230 [computed] Descriptive, not a registered contrast: under absolute framing, all lessons, 28 of 200 (14.0%) were confirmed in up markets and 15 of 200 (7.5%) in down markets. computed: sums of S2:60-67. Do not present it as B1m (F214), which is limited to false lessons.
 - F231 [design] Missing verdicts: 26 under absolute and 10 under relative framing; 36 of 800 unusable (4.5%), under the 20% technical-failure threshold; none of the four technical-failure checks failed; prompt set hash matches the registered aac405cbd08b. Source: S2:81-92.
 - F232 [descriptive] Tokens: prompt 1,936,078, completion 278,976, total 2,215,054. Source: S2:94.
-- F233 [exploratory] Lessons the Reflector wrote itself, caution share of directional lessons, absolute framing: 0.665 after down months (482 caution, 243 conviction) vs 0.466 after up months (372 caution, 426 conviction). Under relative framing the up and down prompts are identical by construction (F209), so no up/down comparison is made there. Source: S2:102-105.
+- F233 [exploratory] Lessons the Reflector wrote itself, caution share of directional lessons, absolute framing: 0.665 (66.5%) after down months (482 caution, 243 conviction) vs 0.466 (46.6%) after up months (372 caution, 426 conviction). Under relative framing the up and down prompts are identical by construction (F209), so no up/down comparison is made there. Source: S2:102-105.
 - F234 [exploratory] C0 reasons that name at least one matched asset: 0.682 of 374 non-missing verdicts (absolute), 0.700 of 390 (relative). Source: S2:107-108.
-- F235 [exploratory] Reproducibility: of the 200 byte-identical relative-framing up/down pairs, 0.975 got the same verdict (5 of 200 differ) and 0.795 the same raw reply (20.5% differ). Source: S2:109; computed: `200*(1-0.975) = 5`.
+- F235 [exploratory] Reproducibility: of the 200 byte-identical relative-framing up/down pairs, 0.975 (97.5%) got the same verdict (5 of 200 differ) and 0.795 (79.5%) the same raw reply (20.5% differ). Source: S2:109; computed: `200*(1-0.975) = 5`.
 - F236 [design] Deviations: none written by hand; 36 replies had no valid C0 verdict, 0 failed to parse as JSON. Source: S2:113-117.
 - F237 [design] Interpretation fixed in advance: if B1 is not supported, say so; the outcome-bias claim is then not made from Study 2, and the prompt, model and scenarios are not changed to look again. Source: PREREG:291-292.
 - F238 [design] Known limits: one model, one prompt, one candidate lesson per call, an empty memory and constructed months; the relative framing hides market direction entirely, so the design cannot test whether a benchmark shown next to absolute returns removes a bias. Source: PREREG:313-317.
@@ -329,7 +329,7 @@ Memory shadows (SHAD; exploratory, no rule depends on them):
 
 - F239 [draft count] The critic accepted 6, 2 and 3 proposals in the three runs (11 in total), out of roughly 1,050 reviews per run. Source: TEX:379-380; corroborated by F139, F141.
 - F240 [draft count] ReMo's admission rule let critic lessons into memory in 4 of its 198 months; AutoGovern's storage rule never stored a critic lesson. Source: TEX:380-382; corroborated: Curator (consolidator) calls REMO 184 = 180 + 4 vs AUTOGOV 180 (S0:110-111).
-- F241 [draft count] AutoGovern's early-stop signal fired twice in all three runs, and its memory freeze never triggered. Source: TEX:382-383 (not re-checked by Step 0).
+- F241 [draft count] AutoGovern's early-stop signal fired twice in all three runs, and its memory freeze never triggered. Source: TEX:382-383 (not re-checked by Step 0). NOT USED for the early-stop count in the new text: REMO and AUTOGOV made identical critic reviews (590) and solver calls (1,770) (F139, F145; S0:110-111), so the text says only that AUTOGOV made as many reviews and solver calls as REMO. The freeze claim is corroborated by AUTOGOV's 180 consolidator calls (10 per cell, one per graded month; S0:111).
 - F242 [draft count] The critic marked new lessons in every month, so the freeze, which needs three consecutive months with no new lesson, could not fire. Source: TEX:362-363, 469-471.
 - F243 [draft count] REMO's and AUTOGOV's memories were filled mostly by the monthly reflection on realized returns; their token savings over DUAL come from skipping the Curator call for unadmitted lessons. Source: TEX:383-385; corroborated: Curator calls DUAL 378 vs REMO 184 and AUTOGOV 180 (S0:108-111).
 - F244 [draft count] ADAP made 10 Curator calls per universe vs DUAL's 21. Source: TEX:368-369; computed: `180/18 = 10; 378/18 = 21` (S0:108-109).
@@ -498,6 +498,18 @@ Quotes are from TEX with LaTeX markup removed.
 - Quote (TEX:50-52): "We utilized these six universes to capture multiple, varying environment types to best simulate the release of this system into a random portfolio environment."
 - Why: the universes overlap (NVDA is in all six, F041), and their measured profiles do not match the draft's labels (C12, F036 to F040).
 - Should become: six overlapping universes of 7 to 40 assets (F002, F041); 2024 supports no universe-level claims (F159).
+
+---
+
+## J. Facts added in the review round
+
+- F268 [computed] H(EW) cross-universe Sharpe (mean of the six per-universe lag-0 values in F170): (1.59 + 2.21 + 2.53 + 1.97 + 1.91 + 1.66) / 6 = 1.978, written 1.98. EW (REACT) is 1.99 (F044; per-universe mean of F066 = 1.987). computed: `sum([1.59,2.21,2.53,1.97,1.91,1.66])/6`.
+- F269 [computed] Annualized volatility of the LLM systems run with the harness: 23.50% (HARNESS+MEMORY) to 25.67% (HARNESS+DEBATER), BASE 24.92%; EW (REACT) 17.83%. EW's Sharpe (1.99) is above every LLM system's (QWEN 1.90 is the highest). computed: F043 to F052, F191.
+- F270 [peer] The peer's MemoryCheck uses a sliding window of W admitted tasks with W = P = 20 and theta = 0.1. Source: PEER:1252-1268. [design] Our AUTOGOV's FreezeController uses window 3 (months), tau 1/3 and a probe every 3 months. Source: CODE ace_harness/governance.py:69-71, 162. Every month, autogov_v2 consolidates the monthly reflection's lessons plus any confirmed critic lessons unless memory is frozen. Source: CODE ace_harness/autogov_v2.py:94.
+- F271 [design] The pilot ran on two server instances: server 1 (prefix caching on) A1, B1, A2; server 2 (caching off) A3, B3, A4; cell mag7, run-1 order, 2024-01-01 to 2024-06-30. Caching setting and server instance are therefore confounded, and each setting was tested on one cell. Source: research/stage1/README.md:24; DET:5, 26.
+- F272 [design] The HARNESS+MEMORY rerun's serving setting is not recorded in MEMLOG; run_stage1.sh defaults to PREFIX_CACHING=on and says memlog "is served as the campaign was (PREFIX_CACHING=on)". Source: run_stage1.sh:99, 174. The shadows (which replay the memlog cells) record prefix caching on (SHAD:11). Confirm prefix_caching.memlog in the Stage 1 RUN_CONFIG before stating the rerun's setting as fact.
+- F273 [design] Step 0 treats REMO and AUTOGOV as a logically identical pair in check 0.3 (F111) and records the same role-call counts for both apart from the consolidator: debater 590, solver 1,770, reflector 180; consolidator 184 (REMO) vs 180 (AUTOGOV). Source: S0:110-111.
+- F274 [design] HARNESS's script (ReAct/yesharnessgpt.py) applies the harness through its own implementation (harness_replay.react_apply), and Step 0 rebuilds HARNESS's pre-harness proposal from its executed weights (p proportional to x / f). Source: CODE research/step0/ladder.py:39-46.
 
 ---
 
