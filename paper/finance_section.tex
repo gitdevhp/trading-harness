@@ -34,9 +34,11 @@ Equal weight, which is less volatile, also has a higher Sharpe ratio (1.99) than
 
 \textbf{AutoGovern saved no tokens over ReMo.}
 AUTOGOV used 0.6\% more tokens than REMO, against the 38\% average saving of Section~\ref{sec:autogov-eval}.
+The other two governed systems did save tokens against their ungoverned counterparts, the comparison behind that 38\%.
 DEBATER+STOP, refinement with ADAP's stopping rules, uses 16.3\% fewer tokens than HARNESS+DEBATER by skipping a final review that cannot change the trade; its stopping rules never changed a decision, so its 4.91\,pp lower total return reflects serving noise (Appendix~\ref{app:fin-determinism}).
-ADAP uses 25.9\% fewer than DUAL; it skips the same review, makes half as many consolidator calls (10 against 21 per universe) and shows memory to its solver in 45 of 198 months.
+ADAP uses 25.9\% fewer than DUAL at a slightly higher return (47.69\% against 45.14\%, inside the noise band); it skips the same review, makes half as many consolidator calls (10 against 21 per universe) and shows memory to its solver in 45 of 198 months.
 It still uses 30.0\% more tokens than DEBATER+STOP, its memoryless twin, for a per-decision gap of $-$0.03\,pp/month [$-$0.30, 0.24].
+Both stay within a point of BASE (47.89\% and 47.69\% against 48.44\%), the single attempt in their own code base; HARNESS runs from a separate script, and its 3.0\,pp lead over BASE is also inside the noise band.
 
 \textbf{The outcome judge could not verify lessons from one month of absolute returns.}
 In a pre-registered study, the judge rated 800 constructed cases (50 templates) in which the named assets' mean return is equal weight plus or minus 3\,pp, which fixes each lesson's truth.

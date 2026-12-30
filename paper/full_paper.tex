@@ -1,0 +1,2065 @@
+% Combined paper: the peer's paper (peer_paper_iclr2027.tex) with the finance stress test
+% (finance_section.tex, with Table 5) at the end of Section 5 and the finance appendix
+% (finance_appendix.tex) before the Prompts appendix. Only the two \input lines differ from the
+% peer's file. Compiles with his template, math_commands.tex, fig/ and .bib.
+\documentclass{article} % For LaTeX2e
+\usepackage{iclr2027_conference,times}
+
+% Optional math commands from https://github.com/goodfeli/dlbook_notation.
+\input{math_commands.tex}
+
+% \usepackage{hyperref}
+\usepackage[colorlinks,citecolor=blue,bookmarksnumbered]{hyperref}
+\usepackage{url}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage[ruled,vlined,linesnumbered]{algorithm2e}
+\SetAlgoNlRelativeSize{-1}
+\usepackage{xcolor}
+\usepackage{colortbl}
+
+\usepackage{wrapfig}
+% float-only pages (appendix tables) start at the top instead of being centred
+\makeatletter
+\setlength{\@fptop}{0pt}
+\setlength{\@fpsep}{18pt plus 2pt}
+\setlength{\@fpbot}{0pt plus 1fil}
+\makeatother
+% ---- Prompt appendix: "editorial minimal" ------------------------------------
+% Needs only tcolorbox (skins + breakable). Fonts are selected by family name
+% (Source Code Pro / Source Sans Pro, both in TeX Live), so the paper's own
+% \rmdefault / \sfdefault / \ttdefault are left untouched.
+\usepackage{tcolorbox}
+\tcbuselibrary{skins,breakable}
+
+\definecolor{pdink}{HTML}{2E343E}    % prompt text: dark grey
+\definecolor{pdnavy}{HTML}{1E293B}   % labels (paper navy)
+\definecolor{pdgrey}{HTML}{6B7280}   % secondary labels
+\definecolor{pdrule}{HTML}{1E293B}   % opening hairline
+\definecolor{pdend}{HTML}{8C95A3}    % closing hairline
+\definecolor{pdph}{HTML}{1F5FAA}     % run-time placeholders (Algorithm 2 blue)
+\definecolor{pdnote}{HTML}{3A404A}   % notes
+\definecolor{pdmark}{HTML}{8A919C}   % markdown delimiters
+
+\newcommand\pdmonofam{\fontencoding{T1}\fontfamily{SourceCodePro-TLF}\fontshape{n}}
+\newcommand\pdsansfam{\fontencoding{T1}\fontfamily{SourceSansPro-TLF}\fontshape{n}}
+\newlength\pdcw        % width of one monospaced cell
+\newlength\pdblank     % height of an empty prompt line
+
+% every monospaced font instance: no ligatures (--, <<, ,,), no hyphenation
+\newcommand\pdfix{\ifdefined\pdfnoligatures\pdfnoligatures\font\fi\hyphenchar\font=-1\relax}
+% code body: 7.8pt Source Code Pro on 9.6pt, ragged right, breaks only at spaces
+\newcommand\pdcodefont{\pdmonofam\fontseries{m}\fontsize{7.8}{9.6}\selectfont\pdfix}
+\newcommand\pdB[1]{{\fontseries{sb}\selectfont\pdfix#1}}
+\newcommand\pdMk[1]{{\color{pdmark}#1}}% markdown ** delimiters, printed but receding
+\newcommand\pdPh[1]{{\color{pdph}\fontseries{sb}\selectfont\pdfix#1}}
+\newcommand\pdElide[1]{{\color{pdgrey}\fontshape{it}\selectfont\pdfix#1}}
+\newcommand\pdbq{\char0\relax}% T1 slot 0 = spacing grave (ASCII backtick)
+\newcommand\pdI[1]{\hskip#1\pdcw\relax}
+% one source line = one paragraph; #1 = continuation indent in cells
+\newcommand\pdL[2]{\hangindent=#1\pdcw\hangafter=1\noindent#2\par}
+\newcommand\pdE{\vskip\pdblank\relax}
+\newcommand\pdEE{\vskip\baselineskip\relax}
+% last-resort break point inside an overlong space-free token
+\newcommand\pdbrk{\penalty5000\relax}
+\newcommand\pdN{\nobreak}
+
+\newenvironment{pdcode}{\par\begingroup
+  \pdcodefont\color{pdink}%
+  \settowidth\pdcw{0}\setlength\pdblank{0.5\baselineskip}%
+  \spaceskip=\pdcw\relax\xspaceskip=\pdcw\relax
+  \leftskip=2.5\pdcw\rightskip=0pt plus 6em\relax\parfillskip=0pt plus 1fil\relax
+  \parindent=0pt\parskip=0pt\relax
+  \hyphenpenalty=10000\exhyphenpenalty=10000\relax
+  \clubpenalty=10000\widowpenalty=10000\interlinepenalty=0\relax
+  \tolerance=10000\hbadness=10000\emergencystretch=0pt\relax
+  }{\par\endgroup}
+
+% notes (prose between header and code) and inline mono inside them
+\newcommand\pdtt[1]{\mbox{\pdmonofam\fontseries{m}\fontsize{7.9}{11}\selectfont\pdfix#1}}
+\newcommand\pdttph[1]{\mbox{\pdmonofam\fontseries{sb}\fontsize{7.9}{11}\selectfont\pdfix\color{pdph}#1}}
+\newenvironment{pdnote}{\par\begingroup\small\color{pdnote}\parindent=0pt
+  \rightskip=0pt plus 3em\relax\parfillskip=0pt plus 1fil\relax
+  \interlinepenalty=10000\relax\clubpenalty=10000\widowpenalty=10000\relax}{\par\endgroup}
+\newcommand\pdgap[1]{\par\vskip#1\relax}
+
+% header pieces
+\newcommand\pdtitle[2]{{\pdsansfam\fontsize{9.5}{11.5}\selectfont
+  {\fontseries{sb}\selectfont\color{pdnavy}#1}\if\relax\detokenize{#2}\relax\else\hspace{0.3em}{\color{pdgrey}#2}\fi}}
+\newcommand\pdtag[1]{{\pdsansfam\fontseries{m}\fontshape{sc}\fontsize{8}{11}\selectfont\color{pdgrey}#1}}
+\newcommand\pdcontd{{\pdsansfam\fontseries{m}\fontshape{it}\fontsize{8}{11}\selectfont\color{pdgrey}continued\hspace{1.2em}}}
+\newcommand\pdcont{{\pdsansfam\fontseries{m}\fontshape{it}\fontsize{7.5}{9}\selectfont\color{pdgrey}continued on next page}}
+
+% at a page break: a dotted hairline running into "continued on next page"
+\newcommand\pdcontmark{\node[anchor=south east, inner sep=0pt] at (frame.south east) {\pdcont};}
+% [#1] = extra tcolorbox keys, #2 = title, #3 = qualifier (may be empty), #4 = environment tag
+\newtcolorbox{pdprompt}[4][]{enhanced, breakable,
+  frame hidden, interior hidden, title hidden,
+  boxrule=0pt, arc=0pt, outer arc=0pt, boxsep=0pt,
+  left=0pt, right=0pt, top=5pt, bottom=6pt,
+  lefttitle=0pt, righttitle=0pt, toptitle=0pt, bottomtitle=3pt,
+  titlerule=0.5pt, titlerule style={pdrule},
+  title={\pdtitle{#2}{#3}\hfill\pdtag{#4}},
+  title after break={\pdtitle{#2}{#3}\hfill\pdcontd\pdtag{#4}},
+  before skip=15pt plus 2pt, after skip=15pt plus 2pt,
+  pad before break=14pt,
+  overlay unbroken={\draw[pdend, line width=0.5pt] (frame.south west) -- (frame.south east);},
+  overlay last={\draw[pdend, line width=0.5pt] (frame.south west) -- (frame.south east);},
+  overlay first={\pdcontmark}, overlay middle={\pdcontmark},
+  lines before break=6, #1}
+% additions to Algorithm 1 in Algorithm 2: a muted print-safe blue, not pure `blue`
+\definecolor{addcolor}{HTML}{1F5FAA}
+\newcommand{\added}[1]{\textcolor{addcolor}{#1}}
+% standard deviations: two sizes down, grey, in parentheses, so the means carry the row
+\newcommand{\sd}[1]{{\footnotesize\color{black!60}(#1)}}
+
+\title{Governing Agent Self-Improvement Across Timescales}
+
+% Authors must not appear in the submitted version. They should be hidden
+% as long as the \iclrfinalcopy macro remains commented out below.
+% Non-anonymous submissions will be rejected without review.
+
+\author{Antiquus S.~Hippocampus, Natalia Cerebro \& Amelie P. Amygdale \thanks{ Use footnote for providing further information
+about author (webpage, alternative address), \emph{not} for acknowledging
+funding agencies.  Funding acknowledgements go at the end of the paper.} \\
+Department of Computer Science\\
+Cranberry-Lemon University\\
+Pittsburgh, PA 15213, USA \\
+\texttt{\{hippo,brain,jen\}@cs.cranberry-lemon.edu} \\
+\And
+Ji Q. Ren \& Yevgeny LeNet \\
+Department of Computational Neuroscience \\
+University of the Witwatersrand \\
+Joburg, South Africa \\
+\texttt{\{robot,net\}@wits.ac.za} \\
+\AND
+Coauthor \\
+Affiliation \\
+Address \\
+\texttt{email}
+}
+
+% The \author macro works with any number of authors. There are two commands
+% used to separate the names and addresses of multiple authors: \And and \AND.
+%
+% Using \And between authors leaves it to \LaTeX{} to determine where to break
+% the lines. Using \AND forces a linebreak at that point. So, if \LaTeX{}
+% puts 3 of 4 authors names on the first line, and the last on the second
+% line, try using \AND instead of \And before the third author name.
+
+\newcommand{\fix}{\marginpar{FIX}}
+\newcommand{\new}{\marginpar{NEW}}
+
+%\iclrfinalcopy % Uncomment for camera-ready version, but NOT for submission.
+\hyphenation{AutoGovern}
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+
+LLM agents can self-improve during deployment through mechanisms operating at different timescales, such as within-task refinement and cross-task memory.
+These mechanisms can improve performance, but each additional refinement round or memory update also incurs inference cost, raising a fundamental question: when is continued self-improvement across timescales still worth the additional cost?
+We study this question through \textbf{ReMo}, a controlled dual-timescale framework for investigating within-task refinement and cross-task memory under a common agent workflow.
+Across general agentic and financial tasks, model sizes, and model families, both mechanisms improve performance and provide complementary gains when combined.
+However, their marginal value diminishes as self-improvement continues.
+Within tasks, additional refinement rounds can add computation with little further benefit; across tasks, memory can continue to grow after further updates provide little measurable improvement.
+These results show that fixed self-improvement policies can continue consuming inference computation after their marginal value has diminished.
+Motivated by this observation, we introduce \textbf{AutoGovern}, a lightweight online strategy that automatically governs whether refinement and memory updating should continue during execution.
+Across AppWorld and Formula, AutoGovern reduces token cost by 38\% on average and by up to 72\% while maintaining comparable task performance.
+Our results suggest treating agent self-improvement as inference computation whose marginal value should be governed over time.
+
+\end{abstract}
+
+\begin{figure}[!b]
+\centering
+\includegraphics[width=\linewidth]{fig/tradeoff_all.pdf}
+\vspace{-0.3in}
+\caption{
+Performance-cost trade-offs on AppWorld and Formula.
+ReMo (refinement + memory enabled) improves performance at higher token cost, while AutoGovern reduces cost with comparable or better performance.
+Filled and hollow markers denote AppWorld \texttt{test\_normal} and \texttt{test\_challenge}.
+}
+\label{fig:tradeoff}
+\end{figure}
+
+\section{Introduction}
+
+LLM agents can self-improve during deployment through a variety of mechanisms, including iterative reflection, persistent memory, evolving context, and reusable skill acquisition~\citep{shinn2023reflexion,wang2024voyager,park2023generative,zhang2026ace}.
+We focus on two of the most common forms: within-task refinement and cross-task memory.
+Within a task, an agent can reflect on an unsuccessful attempt and use the resulting feedback to refine its solution~\citep{madaan2023selfrefine,shinn2023reflexion,gou2024critic,zhou2024lats}.
+Across tasks, it can consolidate useful experience into persistent memory and reuse that experience on future problems~\citep{zhao2024expel,zhong2024memorybank,packer2023memgpt,suzgun2026dynamic,xu2025amem,zhang2026ace}.
+
+Both forms of self-improvement can improve performance, but they also increase inference cost.
+Within a task, refinement requires additional model calls for repeated attempts and feedback, increasing the computation spent on the current task~\citep{madaan2023selfrefine,zhou2024lats,snell2025scaling}.
+Across tasks, memory increases prompt length as stored experience accumulates, raising the context cost of subsequent model calls~\citep{packer2023memgpt,suzgun2026dynamic,zhang2026ace}.
+Combining the two can further improve performance but incurs both sources of cost.
+Crucially, the two mechanisms are not independent: memory can alter the need for refinement by changing the information available to subsequent attempts, while refinement can recover initially unsuccessful tasks and produce successful trajectories that can be consolidated into memory.
+The value of self-improvement at one timescale can therefore depend on what happens at the other.
+Yet prior work has largely studied the control of refinement and memory separately, leaving how to govern them jointly across timescales underexplored~\citep{snell2025scaling,zhu2025scalingagents,suzgun2026dynamic,xu2025amem,jiang2026memcon}.
+This motivates a central question: \emph{how should an agent govern self-improvement across timescales, and when is continued self-improvement still worth its additional cost?}
+
+To investigate these interactions, we introduce \textbf{ReMo} (\textbf{Re}finement + \textbf{M}em\textbf{o}ry), a controlled dual-timescale self-improvement framework.
+% ReMo integrates within-task refinement and cross-task memory in the same agent workflow and supports controlled variants with neither mechanism, either mechanism alone, or both enabled.
+ReMo places both mechanisms in a common agent workflow and allows each to be independently enabled, yielding matched variants with neither, either, or both mechanisms active. This design allows us to isolate their individual and joint performance-cost effects while keeping the underlying agent fixed.
+Across general agentic and financial tasks, model sizes, and model families, ReMo often improves over either mechanism alone, demonstrating complementary gains while incurring higher inference cost.
+Our analysis further reveals substantial diminishing returns at both timescales: additional refinement rounds can consume more computation with little further benefit, while memory can continue to grow after further updates provide little measurable improvement.
+These results expose a common limitation of fixed self-improvement policies: computation can continue after its additional benefit has become small.
+
+Motivated by these findings, we introduce \textbf{AutoGovern}, which automatically governs when self-improvement should continue.
+Within tasks, it can terminate refinement early when further attempts are unlikely to help; across tasks, it selectively controls memory updates and can suspend further memory growth.
+Across AppWorld and Formula, AutoGovern reduces token consumption by 38\% on average and by up to 72\% while maintaining comparable task performance.
+
+\textbf{Our Contributions.}
+% % \begin{itemize}
+% %     \item We introduce \textbf{ReMo}, a unified dual-timescale framework that combines within-task refinement and cross-task memory and isolates their individual and joint effects.
+
+% %     \item Using ReMo, we characterize the performance--cost dynamics of self-improvement, finding complementary gains but diminishing marginal returns at both timescales, so fixed policies keep consuming computation after its benefit has become small.
+
+% %     \item Motivated by this, we introduce \textbf{AutoGovern}, which decides online when refinement and memory updating should continue, reducing token cost by 38\% on average and by up to 72\% while maintaining comparable task performance.
+% % \end{itemize}
+\begin{itemize}
+    \item We introduce \textbf{ReMo}, a controlled framework that unifies within-task refinement and cross-task memory for studying their individual and joint effects.
+
+    \item With ReMo, we characterize the performance-cost dynamics of self-improvement, finding complementary gains but diminishing marginal returns at both timescales, so fixed policies keep consuming computation after its benefit has become small.
+
+    \item Motivated by these findings, we propose \textbf{AutoGovern}, which makes online decisions on whether to continue refinement and whether to update memory, reducing token cost by 38\% on average and by up to 72\% while maintaining comparable task performance.
+\end{itemize}
+\section{Related Work}
+
+\textbf{Refinement-based self-improvement.}
+A broad line of work improves LLM agents through repeated attempts on the same task.
+Self-Refine and CRITIC use self-generated or tool-based feedback to revise outputs, while search-based methods such as LATS explore alternative trajectories using reflection and environment feedback~\citep{madaan2023selfrefine,gou2024critic,zhou2024lats}.
+Recent work further studies adaptive allocation of test-time computation rather than using a fixed budget for every problem~\citep{snell2025scaling,zhu2025scalingagents}.
+
+\textbf{Memory-based self-improvement.}
+Another line of work improves agents by retaining experience across interactions.
+ExpeL, MemoryBank, and MemGPT support persistent experience reuse, while recent systems make memory adaptive through self-curation, dynamic organization, evolving context, or learned memory control~\citep{zhao2024expel,zhong2024memorybank,packer2023memgpt,suzgun2026dynamic,xu2025amem,zhang2026ace,jiang2026memcon,rana2026oblivion}.
+
+\textbf{Self-improvement across timescales.}
+Several systems combine short-horizon improvement with persistent experience reuse.
+Voyager pairs iterative program improvement with an expanding skill library; Reflexion couples verbal feedback with episodic memory; ReasoningBank combines persistent reasoning memory with memory-aware test-time scaling; and MUSE-Autoskill integrates persistent skill reuse with feedback-driven refinement~\citep{wang2024voyager,shinn2023reflexion,ouyang2026reasoningbank,lin2026museautoskill}.
+Rather than proposing a new combination of refinement and memory, we study when continued self-improvement at each timescale remains worth its inference cost.
+ReMo provides a controlled framework for characterizing how the marginal value of refinement and memory evolves, while AutoGovern governs whether further self-improvement should continue.
+
+
+\section{ReMo: A Controlled Dual-Timescale Framework}
+\label{sec:remo}
+
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=0.99\linewidth]{fig/dual-timescale-v4.pdf}
+    \caption{
+    Overview of ReMo.
+    Within a task, unsuccessful attempts are refined using critic feedback for up to $K$ attempts.
+    Across tasks, admitted experience is consolidated into persistent memory and reused by subsequent tasks.
+    }
+    \label{fig:overview}
+\end{figure}
+
+
+To study within-task refinement and cross-task memory under a common agent workflow, we introduce \textbf{ReMo} (\textbf{Re}finement + \textbf{M}em\textbf{o}ry), a controlled dual-timescale self-improvement framework.
+ReMo contains two common forms of inference-time self-improvement: feedback-guided regeneration within a task~\citep{madaan2023selfrefine,shinn2023reflexion,gou2024critic} and persistent experience reuse across tasks~\citep{zhao2024expel,wang2024voyager,suzgun2026dynamic}.
+By enabling neither mechanism, either mechanism alone, or both together while keeping the underlying agent fixed, ReMo allows us to isolate their individual and joint effects.
+
+ReMo consists of three components: a \emph{solver}, a \emph{critic}, and a \emph{consolidator}.
+The solver attempts the current task, the critic evaluates the resulting trajectory and produces feedback, and the consolidator converts admitted experience into persistent memory.
+The critic does not observe ground-truth task labels during execution; its verdict determines whether the agent continues refinement or admits the trajectory for memory consolidation.
+Figure~\ref{fig:overview} illustrates the overall workflow.
+
+\begin{itemize}
+    \item \textbf{Within-task refinement.}
+    If an attempt is judged incorrect, the critic produces a reflection based on the trajectory, execution result, and available environment feedback.
+    The solver then uses this reflection to regenerate a solution for the same task.
+    This refinement state is local to the current task and is discarded when the task ends.
+
+    \item \textbf{Cross-task memory.}
+    If an attempt completes the task and is judged correct, it is admitted for memory consolidation.
+    The consolidator extracts reusable information from the admitted experience and updates an external memory that persists across tasks.
+    In our implementation, subsequent solver calls receive the full current memory in context.
+\end{itemize}
+
+
+
+\begin{wrapfigure}{r}{0.49\columnwidth}
+\vspace{-0.5em}
+\hfill
+\begin{minipage}{0.45\columnwidth}
+\begin{algorithm}[H]
+\small
+\caption{ReMo}
+\label{alg:remo}
+\KwIn{task stream $\mathcal{T}$, memory $M$, budget $K$}
+
+\For{each task $t \in \mathcal{T}$}{
+    $\rho \leftarrow \emptyset$\;
+    $\mathit{admitted} \leftarrow \mathbf{false}$\;
+
+    \For{$r = 1$ \KwTo $K$}{
+        $\tau \leftarrow \textsc{Solve}(t,M,\rho)$\;
+        $(\rho,v) \leftarrow \textsc{Reflect}(t,\tau,M,\rho)$\;
+
+        \If{$\mathrm{completed}(\tau) \land v=\mathtt{correct}$}{
+            $\mathit{admitted} \leftarrow \mathbf{true}$\;
+            \textbf{break}\;
+        }
+    }
+
+    \If{$\mathit{admitted}$}{
+        $M \leftarrow \textsc{Consolidate}(M,\rho)$\;
+    }
+}
+\end{algorithm}
+\end{minipage}
+\vspace{-0.3em}
+\end{wrapfigure}
+
+
+Algorithm~\ref{alg:remo} formalizes the procedure.
+ReMo processes a task stream $\mathcal{T}$ sequentially while maintaining an external memory $M$ across tasks.
+For each task, the solver receives a budget of at most $K$ attempts.
+At round $r$, \textsc{Solve} produces a trajectory $\tau$ conditioned on the task $t$, the current memory $M$, and the reflection $\rho$ from the previous round, with $\rho=\emptyset$ initially.
+The critic then applies \textsc{Reflect} and returns an updated reflection $\rho$ and a verdict $v \in \{\mathtt{correct},\mathtt{incorrect}\}$.
+If the trajectory completes the task and is judged correct, it is admitted and refinement stops.
+Otherwise, the reflection is used for another attempt, up to the budget $K$.
+An admitted attempt updates memory; otherwise, memory remains unchanged.
+
+The two loops operate at different timescales but are coupled.
+Memory changes the information available to subsequent attempts and can therefore affect the need for refinement.
+Refinement, in turn, can recover initially unsuccessful tasks and produce admitted trajectories that become candidates for persistent memory.
+Thus, self-improvement at one timescale can affect the opportunities for self-improvement at the other.
+
+This interaction also couples their inference costs.
+Refinement introduces additional model calls within the current task, while memory growth increases the context supplied to subsequent calls.
+Moreover, because memory admission depends on the critic's verdict rather than ground-truth correctness, incorrectly admitted experience can persist and influence future tasks.
+ReMo therefore provides a controlled setting for studying the gains and costs of self-improvement at both timescales.
+
+\textbf{Special cases.}
+Our controlled study uses four ReMo configurations:
+(1) \textbf{Plain ReAct~\citep{yao2023react}}, with $K=1$ and $M=\emptyset$, where the agent makes a single attempt with no refinement or persistent memory;
+(2) \textbf{Refinement only}, with $M=\emptyset$ and $K>1$, where the solver may regenerate its solution for up to $K$ attempts but no experience persists across tasks;
+(3) \textbf{Memory only}, with $K=1$, where each task receives a single attempt while admitted experience can be consolidated into memory for future tasks; and
+(4) \textbf{Full ReMo}, with $K>1$ and persistent memory enabled, combining both loops.
+\textit{Unless stated otherwise, \textsc{ReMo} refers to the full configuration with both loops enabled under fixed policies.}
+An attempt judged incorrect triggers another refinement round until the budget $K$ is exhausted, while every admitted attempt is consolidated into memory.
+
+\section{Characterizing the Marginal Value of Self-Improvement}
+\subsection{Experimental Setup}
+\label{sec:setup}
+
+\textbf{Models.}
+For each run, the solver, critic, and consolidator use the same base model.
+We vary both model size and family, evaluating \texttt{gpt-oss-120b}\footnote{\href{https://huggingface.co/openai/gpt-oss-120b}{\texttt{https://huggingface.co/openai/gpt-oss-120b}}}, \texttt{gpt-oss-20b}\footnote{\href{https://huggingface.co/openai/gpt-oss-20b}{\texttt{https://huggingface.co/openai/gpt-oss-20b}}}, and \texttt{Qwen3.5-27B}\footnote{\href{https://huggingface.co/Qwen/Qwen3.5-27B}{\texttt{https://huggingface.co/Qwen/Qwen3.5-27B}}}.
+
+\textbf{Benchmarks.}
+We evaluate ReMo on three benchmarks spanning interactive agentic tasks, financial numerical reasoning, and financial deep research.
+These benchmarks provide different forms of interaction and therefore different evidence to the critic during execution.
+\textit{(1) AppWorld.}
+AppWorld evaluates digital tasks in a simulated environment of nine applications and 457 APIs~\citep{trivedi2024appworld}.
+The agent interacts with the environment by writing code in a Python REPL and observing execution results.
+Tasks are grouped into scenarios and evaluated post hoc using state-based unit tests.
+We report task goal completion (TGC), the fraction of individual tasks completed successfully, and scenario goal completion (SGC), which requires all tasks in a scenario to succeed.
+We evaluate both test splits: \texttt{test\_normal}, with 168 tasks across 56 scenarios, and the harder \texttt{test\_challenge}, with 417 tasks across 139 scenarios.
+\textit{(2) Formula.}
+Formula is the 200-question Financial Math test set~\citep{wang2025finlora}.
+It consists of numerical questions grounded in financial statement analysis, where the agent must identify the relevant quantities and apply the appropriate financial formula.
+Unlike AppWorld, Formula provides no interactive execution environment, so the critic evaluates the generated reasoning and numerical solution without access to the ground-truth answer.
+We report exact-answer accuracy.
+\textit{(3) FinanceGym.}
+FinanceGym is a point-in-time benchmark for financial deep-research agents~\citep{xiao2026financeharness}.
+Given a research question and a cutoff date, the agent retrieves only documents available by that date and produces a cited report.
+The benchmark contains 400 public questions evaluated against 2{,}464 withheld expert rubric items, each scored from 0 to 4 and normalized to a percentage.
+The rubrics and grading results remain hidden during execution, so the agent receives no external evaluation signal before submitting its report.
+
+\textbf{Protocol.}
+We evaluate all agents online over each benchmark stream.
+ReMo updates memory sequentially using only information available during execution and never observes ground-truth labels, AppWorld unit tests, or post hoc evaluation scores.
+Unless otherwise noted, we report the mean and standard deviation over five independent runs.
+
+\subsection{Finding 1: Self-Improvement Improves Performance but Increases Inference Cost}
+
+Figure~\ref{fig:tradeoff} illustrates task performance against tokens consumed per task for every configuration; full results with standard deviations are in Appendix~\ref{app:cost} (Tables~\ref{tab:main-results}-\ref{tab:formula}).
+Across model sizes, model families, and task domains, both within-task refinement and cross-task memory generally improve performance over the non-self-improving ReAct baseline.
+Enabling both loops often adds further gains over either mechanism alone, showing that the two can be complementary.
+For example, on AppWorld \texttt{test\_normal}, \texttt{gpt-oss-120b} improves from 43.1 TGC with ReAct to 56.9 with memory and 64.1 with ReMo, while \texttt{Qwen3.5-27B} improves from 33.3 to 73.8 and 75.7, respectively.
+
+\begin{table}[t]
+\centering
+\setlength{\tabcolsep}{5pt}
+\begin{tabular}{llllll}
+\toprule
+Model & Scaffold & Overall $\uparrow$ & Pre-cutoff & Post-cutoff & SE \\
+\midrule
+\texttt{Claude-Opus-5} & FinanceHarness & 44.9 & 63.8 & 15.7 & 0.9 \\
+\texttt{Gemini-3.1-Pro} & FinanceHarness & 35.0 & 50.5 & 11.5 & 0.8 \\
+\texttt{Claude-Opus-4.7} & ReAct & 34.1 & 50.1 & 9.9 & 0.8 \\
+\rowcolor{black!8} \texttt{gpt-oss-120b} & FinanceHarness + ReMo & 32.8 & 48.1 & 9.0 & 0.9 \\
+\texttt{Qwen3.6-27B} & FinanceHarness & 32.4 & 45.7 & 11.8 & 0.8 \\
+\texttt{gpt-oss-120b} & FinanceHarness & 31.9 & 47.0 & 8.1 & 0.7 \\
+\texttt{GPT-5.5} & ReAct & 31.8 & 47.5 & 8.0 & 0.7 \\
+\texttt{gpt-oss-120b} & ReAct & 18.7 & 27.8 & 5.2 & 0.8 \\
+\bottomrule
+\end{tabular}
+\caption{
+FinanceGym results.
+We report the overall rubric score (\%), its pre-cutoff and post-cutoff components, and standard error.
+Full leaderboard results are reported in Table~\ref{tab:financegym-full}.
+}
+\label{tab:financegym}
+\end{table}
+
+These gains, however, come with substantially higher token consumption.
+Refinement introduces additional inference rounds within a task, while memory increases the context consumed by subsequent tasks, and ReMo incurs both sources of cost.
+Moreover, additional self-improvement does not always translate into better performance.
+On AppWorld \texttt{test\_normal}, for example, \texttt{Qwen3.5-27B} with ReMo reaches 75.7 TGC at $K=2$ using 343k tokens per task, but falls to 73.5 TGC at $K=3$ while consuming 7\% more tokens (368k).
+
+On FinanceGym, ReMo also improves on top of a stronger domain-specific scaffold.
+Using the same \texttt{gpt-oss-120b} base model, FinanceHarness improves the overall score from 18.7 with plain ReAct to 31.9, while adding ReMo further increases it to 32.8 (Table~\ref{tab:financegym}).
+The gain holds on both components: the pre-cutoff score rises from 47.0 to 48.1 and the post-cutoff from 8.1 to 9.0.
+
+\subsection{Finding 2: The Marginal Value of Refinement Diminishes Within Tasks}
+\label{sec:finding2}
+
+\begin{table}[t]
+\centering
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{llllll}
+\toprule
+& $K{=}1$ & $K{=}2$ & $K{=}3$ & $K{=}4$ & $K{=}5$ \\
+\midrule
+\multicolumn{6}{l}{\textit{Performance}} \\
+TGC (\%) $\uparrow$
+& 56.9 \sd{2.4}
+& 61.3 \sd{2.1}
+& \textbf{64.1} \sd{2.1}
+& 60.1 \sd{1.8}
+& 59.3 \sd{2.3} \\
+
+SGC (\%) $\uparrow$
+& 40.5 \sd{3.7}
+& 43.5 \sd{4.1}
+& \textbf{48.2} \sd{3.8}
+& 46.4 \sd{1.8}
+& 41.1 \sd{8.2} \\
+
+\midrule
+\multicolumn{6}{l}{\textit{Critic}} \\
+Admitted (\%)
+& 81.0 \sd{2.1}
+& 96.0 \sd{1.8}
+& 98.1 \sd{1.2}
+& 99.0 \sd{1.7}
+& 99.4 \sd{0.6} \\
+
+FDR (\%) $\downarrow$
+& \textbf{34.5} \sd{5.2}
+& 36.6 \sd{2.6}
+& 35.0 \sd{2.9}
+& 39.5 \sd{2.5}
+& 40.5 \sd{2.7} \\
+
+Specificity (\%) $\uparrow$
+& \textbf{35.0}
+& 8.8
+& 4.0
+& 2.0
+& 1.0 \\
+
+NPV (\%) $\uparrow$
+& 79.2
+& \textbf{85.0}
+& 75.0
+& 80.0
+& 66.7 \\
+
+\midrule
+\multicolumn{6}{l}{\textit{Cost}} \\
+Rounds per task
+& 1.00 \sd{0.00}
+& 1.18 \sd{0.04}
+& 1.26 \sd{0.03}
+& 1.28 \sd{0.07}
+& 1.30 \sd{0.06} \\
+
+Memory tokens ($\times 10^3$)
+& 39.6 \sd{2.2}
+& 48.6 \sd{3.5}
+& 46.7 \sd{1.8}
+& 47.9 \sd{3.5}
+& 47.2 \sd{2.8} \\
+
+Tokens per task ($\times 10^3$)
+& 475 \sd{21}
+& 637 \sd{51}
+& 687 \sd{53}
+& 696 \sd{48}
+& 738 \sd{76} \\
+\bottomrule
+\end{tabular}
+\caption{
+Effect of refinement budget $K$ on ReMo with \texttt{gpt-oss-120b} on AppWorld \texttt{test\_normal}, mean of five runs.
+Critic metrics are scored against unit-test outcomes; specificity and NPV pool all runs.
+}
+\label{tab:ablation-k}
+\end{table}
+
+Tables~\ref{tab:ablation-k} and~\ref{tab:formula-k} vary the refinement budget $K$ from 1 to 5 while keeping cross-task memory enabled.
+Here, $K=1$ disables within-task refinement, while larger values allow additional attempts after an unsuccessful round.
+Across both benchmarks, performance improves with a small amount of refinement but does not continue improving as the budget grows.
+On AppWorld \texttt{test\_normal}, TGC increases from 56.9 at $K=1$ to 64.1 at $K=3$, but falls to 59.3 at $K=5$; SGC follows the same pattern, peaking at 48.2 at $K=3$.
+Formula peaks earlier, improving from 71.5 accuracy at $K=1$ to 73.8 at $K=2$, after which performance remains between 72.5 and 72.7.
+
+Total inference cost continues to increase after the performance benefit of additional refinement saturates.
+On AppWorld, token consumption rises from 475k per task at $K=1$ to 687k at the best-performing $K=3$, and further to 738k at $K=5$.
+Relative to $K=3$, $K=5$ consumes about 7\% more tokens while reducing TGC by 4.8 points.
+Formula exhibits a smaller increase, from 16.7k tokens per task at $K=1$ to 19.0k at $K=5$, but the additional computation provides no improvement beyond the peak at $K=2$.
+Even at $K=5$, the average number of rounds is only 1.30 on AppWorld and 1.08 on Formula, so most tasks terminate after the first attempt.
+
+Under the fixed ReMo critic, larger refinement budgets also change admission behavior.
+Let $\mathrm{TP}$ and $\mathrm{FP}$ denote admitted tasks that do and do not pass the ground-truth evaluation, and $\mathrm{FN}$ and $\mathrm{TN}$ their unadmitted counterparts.
+We report
+$\mathrm{Admitted}=(\mathrm{TP}+\mathrm{FP})/N$,
+$\mathrm{FDR}=\mathrm{FP}/(\mathrm{TP}+\mathrm{FP})$,
+$\mathrm{Specificity}=\mathrm{TN}/(\mathrm{TN}+\mathrm{FP})$, and
+$\mathrm{NPV}=\mathrm{TN}/(\mathrm{TN}+\mathrm{FN})$.
+On AppWorld, the admitted fraction rises from 81.0\% at $K=1$ to 99.4\% at $K=5$, while FDR increases from 34.5\% to 40.5\% and specificity falls from 35.0\% to 1.0\%.
+Formula shows the same trend: admission rises from 93.5\% to 98.8\% and specificity falls from 18.1\% to 3.0\%.
+Additional rounds thus give rejected tasks repeated chances to receive a positive critic verdict, reducing the selectivity of admission.
+
+Taken together, these results show that a single fixed refinement budget is inefficient under the ReMo workflow.
+Useful refinement depth varies across settings, most tasks do not require the full budget, and additional rounds can increase cost with little or no improvement in final performance.
+This motivates deciding whether to continue refinement separately for each task and refinement stage.
+
+
+\begin{table}[t]
+\centering
+\setlength{\tabcolsep}{2.5pt}
+\begin{tabular}{llllll}
+\toprule
+& $K{=}1$ & $K{=}2$ & $K{=}3$ & $K{=}4$ & $K{=}5$ \\
+\midrule
+\multicolumn{6}{l}{\textit{Performance}} \\
+Accuracy (\%) $\uparrow$
+& 71.5 \sd{0.5}
+& \textbf{73.8} \sd{2.0}
+& 72.5 \sd{0.5}
+& 72.5 \sd{1.0}
+& 72.7 \sd{0.3} \\
+
+\midrule
+\multicolumn{6}{l}{\textit{Critic}} \\
+Admitted (\%)
+& 93.5 \sd{0.5}
+& 97.7 \sd{1.4}
+& 99.3 \sd{0.3}
+& 99.0 \sd{0.5}
+& 98.8 \sd{0.6} \\
+
+FDR (\%) $\downarrow$
+& 25.0 \sd{0.4}
+& \textbf{24.6} \sd{1.3}
+& 27.2 \sd{0.8}
+& 26.9 \sd{1.0}
+& 26.8 \sd{0.7} \\
+
+Specificity (\%) $\uparrow$
+& \textbf{18.1}
+& 8.3
+& 1.8
+& 3.0
+& 3.0 \\
+
+NPV (\%) $\uparrow$
+& 79.5
+& \textbf{92.9}
+& 75.0
+& 83.3
+& 71.4 \\
+
+\midrule
+\multicolumn{6}{l}{\textit{Cost}} \\
+Rounds per task
+& 1.00 \sd{0.00}
+& 1.07 \sd{0.01}
+& 1.09 \sd{0.01}
+& 1.09 \sd{0.02}
+& 1.08 \sd{0.04} \\
+
+Memory tokens ($\times 10^3$)
+& 13.1 \sd{1.1}
+& 12.7 \sd{1.6}
+& 12.9 \sd{1.3}
+& 13.1 \sd{1.8}
+& 14.2 \sd{0.6} \\
+
+Tokens per task ($\times 10^3$)
+& 16.7 \sd{0.8}
+& 17.5 \sd{1.9}
+& 17.8 \sd{1.5}
+& 18.2 \sd{2.4}
+& 19.0 \sd{0.4} \\
+\bottomrule
+\end{tabular}
+\caption{
+Effect of refinement budget $K$ on ReMo with \texttt{gpt-oss-120b} on Formula, mean of five runs.
+Critic metrics are scored against reference answers; specificity and NPV pool all runs.
+}
+\label{tab:formula-k}
+\end{table}
+
+\subsection{Finding 3: The Marginal Value of Memory Updates Diminishes Across Tasks}
+\label{sec:finding3}
+
+Memory grows throughout ReMo because every admitted task is consolidated.
+To test whether later updates remain useful, we compare three conditions that use the same model, task stream, and refinement budget but differ in their memory update policy.
+\emph{No memory} disables cross-task memory, \emph{Online} updates memory throughout the stream, and \emph{Frozen after $n$} updates memory for the first $n$ tasks and then keeps it fixed.
+Comparing Frozen with Online therefore isolates the contribution of memory updates made after task $n$.
+Figure~\ref{fig:learn-freeze} plots performance against how far into the stream memory is updated for $K{=}1$ and $K{=}3$; Tables~\ref{tab:appworld-transfer} and~\ref{tab:formula-transfer} in Appendix~\ref{app:memory-freeze} report all five budgets.
+
+\begin{wrapfigure}{r}{0.46\linewidth}
+\vspace{-12pt}
+\centering
+\includegraphics[width=\linewidth]{fig/learn_then_freeze.pdf}
+\vspace{-4pt}
+\caption{\raggedright Learn-then-freeze with \texttt{gpt-oss-120b}. The x-axis is the number of tasks with memory updates ($0$: No memory; last tick: Online); final memory size is shown below each tick.}
+\label{fig:learn-freeze}
+\vspace{-10pt}
+\end{wrapfigure}
+
+On AppWorld, memory updates after task 90 provide little measurable benefit.
+Across all refinement budgets, freezing memory at task 90 yields similar performance to continuing online updates, both over the full 168-task stream and on the 78 tasks that follow the freeze point.
+On the post-freeze suffix, TGC differs by only $-1.3$ to $+2.6$ points across $K=1,\ldots,5$, with no consistent advantage for continued updating.
+Yet the frozen memory contains only 19.2-23.5k tokens, compared with 39.6-48.6k under online updating.
+Thus, updates over the remaining 78 tasks roughly double memory size without a corresponding improvement in downstream performance.
+Formula shows a similar pattern.
+After learning from the first 100 of 200 questions, freezing memory matches or exceeds Online over the full stream at four of the five refinement budgets.
+For example, at $K=4$, Frozen achieves 74.5\% accuracy compared with 72.5\% for Online while retaining only 6.6k memory tokens.
+On the questions that follow each freeze point (Appendix Table~\ref{tab:formula-transfer}), freezing after 50 questions can still reduce performance, whereas freezing after 150 makes little difference.
+
+Useful memory accumulates early in the stream, but later updates add little, and the saturation point varies across settings.
+Because every additional memory entry also increases the context consumed by subsequent calls, unnecessary memory growth incurs a persistent downstream cost.
+These results motivate deciding online when continued memory updating remains worthwhile.
+
+\section{AutoGovern: Online Governance Across Timescales}
+\label{sec:autogov}
+
+\subsection{From Marginal Value to Online Governance}
+\label{sec:autogov-bridge}
+
+The preceding results suggest a common view of self-improvement across timescales.
+An additional refinement round or memory update may improve current or future performance, but also incurs additional inference cost.
+The relevant quantity is therefore its marginal value: whether the expected benefit of one more self-improvement operation justifies its additional cost.
+
+Conceptually, for a self-improvement action $a$ taken in agent state $s$, we write
+\[
+\mathcal{V}(a \mid s)
+=
+\mathbb{E}[\Delta R \mid s,a]
+-
+\lambda\,\mathbb{E}[\Delta C \mid s,a],
+\]
+where $\mathcal{V}(a \mid s)$ is the marginal value of action $a$ in state $s$, $\Delta R$ and $\Delta C$ denote the expected utility gain and additional inference cost induced by the action over subsequent execution, and $\lambda$ controls their relative importance.
+The true marginal value is not directly observable online.
+AutoGovern therefore does not explicitly estimate $\mathcal{V}$; instead, it uses signals available to the critic to decide whether further refinement or memory updating still appears useful.
+
+\subsection{Governance Strategy}
+\label{sec:autogov-strategy}
+
+
+\begin{wrapfigure}{r}{0.52\columnwidth}
+\vspace{-0.5em}
+\hfill
+\begin{minipage}{0.48\columnwidth}
+\begin{algorithm}[H]
+\small
+\caption{AutoGovern;\protect\newline additions to Algorithm~\ref{alg:remo} in \added{blue}}
+\label{alg:autogov}
+\KwIn{task stream $\mathcal{T}$, memory $M$, budget $K$}
+
+\added{$\mathit{frozen} \leftarrow \mathbf{false}$}\;
+
+\For{each indexed task $(i,t) \in \mathcal{T}$}{
+    $\rho \leftarrow \emptyset$\;
+    $\mathit{admitted} \leftarrow \mathbf{false}$\;
+
+    \For{$r = 1$ \KwTo $K$}{
+        $\tau \leftarrow \textsc{Solve}(t,M,\rho)$\;
+
+        $(\rho,v,\added{g_{\mathrm{ref}},g_{\mathrm{sto}}})
+        \leftarrow \textsc{Reflect}(t,\tau,M,\rho)$\;
+
+        \If{$\mathrm{completed}(\tau)$ {\bf and} $v=\mathtt{correct}$}{
+            $\mathit{admitted} \leftarrow \mathbf{true}$\;
+            \textbf{break}\;
+        }
+
+        \added{\If{{\bf not} $g_{\mathrm{ref}}$}{
+            \textbf{break}\;
+        }}
+    }
+
+    \If{$\mathit{admitted}$}{
+        \added{\If{$\mathit{frozen}$ {\bf and}
+        ${\normalfont\textsc{Probe}}(i,g_{\mathrm{sto}})$}{
+            $\mathit{frozen} \leftarrow \mathbf{false}$\;
+        }}
+
+        \eIf{$g_{\mathrm{sto}}$ \added{{\bf and not} $\mathit{frozen}$}}{
+            $M \leftarrow \textsc{Consolidate}(M,t,\tau,\rho)$\;
+        }{
+            leave $M$ unchanged\;
+        }
+
+        \added{$\mathit{frozen} \leftarrow \mathit{frozen} \lor{}$\newline
+        \hspace*{1em}$\textsc{MemoryCheck}(g_{\mathrm{sto}},\rho,M)$}\;
+    }
+}
+\end{algorithm}
+\end{minipage}
+\vspace{-0.3em}
+\end{wrapfigure}
+
+
+AutoGovern governs the ReMo workflow at three decision points: whether to attempt another refinement round, whether an admitted experience is worth storing, and whether memory should remain open to new entries (Algorithm~\ref{alg:autogov}).
+
+\textbf{Terminating refinement early (from Finding~2).}
+Alongside its correctness verdict, the critic returns a governance decision $g_{\mathrm{ref}}$ that answers a different question: not whether the current attempt is correct, but whether another attempt is worth making.
+If the current attempt is not admitted and $g_{\mathrm{ref}}$ is negative, refinement stops immediately instead of consuming the remaining budget.
+This directly targets the behavior observed in Finding~2: useful refinement depth varies across settings, while additional rounds can increase cost and give rejected tasks repeated opportunities to produce an attempt that receives a positive critic verdict.
+A task terminated by $g_{\mathrm{ref}}$ is not admitted and therefore cannot update memory.
+
+\textbf{Storing selectively and freezing memory (from Finding~3).}
+Finding~3 shows that memory can continue to grow after the marginal value of further updates has become small.
+For each admitted task, the critic returns $g_{\mathrm{sto}}$, which judges whether the current experience contributes new reusable information worth adding to memory.
+If $g_{\mathrm{sto}}$ is positive and memory is open, the experience is consolidated into $M$; otherwise, $M$ remains unchanged.
+Across tasks, AutoGovern maintains a frozen state that determines whether new experiences may be consolidated.
+When memory is frozen, a periodic \textsc{Probe} reopens it only if the current admitted experience is itself judged worth storing, before the storage decision is applied.
+After each admitted task is processed, \textsc{MemoryCheck} may freeze memory if memory-update demand has remained low over a sliding window; the resulting decision governs subsequent tasks.
+Throughout this process, frozen memory remains available to the solver as context and is only prevented from receiving new updates.
+Thus, unlike the fixed freeze points of Finding~3, AutoGovern decides online when to suspend and resume memory growth.
+Appendix~\ref{app:memory-check} defines \textsc{Probe} and \textsc{MemoryCheck} in full.
+
+\subsection{Results}
+\label{sec:autogov-eval}
+
+We evaluate AutoGovern with the agents, benchmarks, and protocol of Section~\ref{sec:setup} at $K{=}3$, using fixed memory-governance parameters across settings (Appendix~\ref{app:memory-check}); full results are in Appendix~\ref{app:autogov}.
+
+\textbf{AutoGovern reduces cost while largely preserving performance.}
+AutoGovern uses fewer tokens than ReMo in all eight settings, by 38\% on average and by up to 72\% (Figure~\ref{fig:tradeoff}).
+For \texttt{gpt-oss-120b}, cost falls by 44\% on \texttt{test\_normal} and 39\% on \texttt{test\_challenge}, while TGC rises by 1.7 and 3.4 points, respectively.
+On Formula, \texttt{Qwen3.5-27B} uses 72\% fewer tokens while gaining 2.5 points of accuracy.
+Mean performance is matched or improved in six settings and lower by at most 1.3 points in the remaining two.
+On AppWorld, AutoGovern also achieves higher mean task performance than ACE and Dynamic Cheatsheet with the evaluated \texttt{gpt-oss} models, although the token-cost trade-off varies by model (Tables~\ref{tab:sota} and~\ref{tab:sota-challenge}).
+
+\textbf{Most of the saving comes from governing memory.}
+AutoGovern ends with a smaller memory in every setting (e.g., 19.7k vs.\ 46.7k tokens for \texttt{gpt-oss-120b} on \texttt{test\_normal}), reducing the context cost of subsequent calls, while the number of refinement rounds changes only modestly.
+At $K{=}1$, where only memory is governed, AutoGovern already reduces the cost of \texttt{gpt-oss-120b} on \texttt{test\_normal} by 39\% while increasing TGC from 56.9 to 61.7, consistent with Finding~3.
+
+\textbf{AutoGovern attenuates cost growth with the refinement budget.}
+From $K{=}1$ to $K{=}5$, ReMo's cost on \texttt{test\_normal} rises by 55\%, compared with 38\% for AutoGovern.
+AutoGovern remains 39-46\% cheaper at every budget while achieving higher mean TGC throughout (Table~\ref{tab:appworld-k-autogov}).
+Its best mean result, 67.3 TGC at $K{=}4$, exceeds ReMo's best mean TGC while using 43\% fewer tokens.
+
+
+\begin{table}[htbp]
+\centering
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lllll}
+\toprule
+& TGC (\%) & SGC (\%) & Memory ($\times 10^3$) & Tokens ($\times 10^3$) \\
+\midrule
+\multicolumn{5}{l}{\texttt{gpt-oss-120b}} \\
+ACE & 57.4 \sd{4.9} & 39.3 \sd{5.1} & 48.0 \sd{2.5} & 560 \sd{30} \\
+DC & 58.2 \sd{1.9} & 44.6 \sd{3.3} & \textbf{4.2} \sd{4.3} & \textbf{191} \sd{8} \\
+AutoGovern & \textbf{65.8} \sd{3.1} & \textbf{49.6} \sd{4.8} & 19.7 \sd{1.2} & 385 \sd{32} \\
+\midrule
+\multicolumn{5}{l}{\texttt{gpt-oss-20b}} \\
+ACE & 8.4 \sd{1.7} & 0.4 \sd{0.8} & 22.5 \sd{3.3} & 654 \sd{49} \\
+DC & 8.1 \sd{2.6} & 2.5 \sd{3.0} & 7.9 \sd{4.3} & \textbf{601} \sd{108} \\
+AutoGovern & \textbf{14.1} \sd{6.1} & \textbf{6.0} \sd{2.7} & \textbf{6.3} \sd{1.1} & 905 \sd{212} \\
+\midrule
+\multicolumn{5}{l}{\texttt{Qwen3.5-27B}} \\
+ACE & 73.9 \sd{1.6} & 61.1 \sd{4.1} & 13.1 \sd{2.0} & 342 \sd{27} \\
+DC & 72.8 \sd{2.5} & 59.3 \sd{5.8} & 13.3 \sd{1.5} & 428 \sd{15} \\
+AutoGovern & \textbf{74.2} \sd{1.6} & \textbf{62.1} \sd{3.0} & \textbf{0.6} \sd{0.1} & \textbf{257} \sd{12} \\
+\bottomrule
+\end{tabular}
+\caption{AppWorld \texttt{test\_normal}: AutoGovern ($K{=}3$) vs.\ ACE~\citep{zhang2026ace} and Dynamic Cheatsheet (DC)~\citep{suzgun2026dynamic}. TGC and SGC (\%), final memory size, and total token cost (prompt + completion) per task, the last two in thousands of tokens; mean (standard deviation) over five runs. Best value per model in bold.}
+\label{tab:sota}
+\end{table}
+
+\input{finance_section}
+
+\section{Conclusion}
+
+We studied self-improvement in LLM agents through ReMo, a controlled framework combining within-task refinement and cross-task memory.
+Across settings, the two mechanisms provide complementary gains, but their marginal value diminishes at both timescales: within tasks, performance peaks at a small refinement budget while cost keeps rising; across tasks, memory frozen midway through the stream matches online updating at roughly half the size.
+These findings motivate AutoGovern, which decides online when refinement and memory updating should continue, reducing token cost by 38\% on average and by up to 72\% while largely preserving task performance.
+Our study has two main limitations: it evaluates a limited set of tasks that are not highly challenging, and it considers only two self-improvement mechanisms, refinement and memory.
+Future work could extend governance to more and harder long-horizon tasks and to other forms of self-improvement.
+
+
+\bibliography{iclr2027_paper_ref}
+\bibliographystyle{iclr2027_conference}
+
+\clearpage
+\appendix
+
+
+\section*{AI Use Statement}
+
+Large language models are the object of study in this work: the solver, critic, and consolidator of ReMo and AutoGovern are calls to the open-weight models listed in Section~\ref{sec:setup}, and their outputs are part of the systems being evaluated.
+All reported performance numbers come from the benchmarks' own evaluation (AppWorld unit tests, exact-answer accuracy on Formula, and the FinanceGym expert rubrics), never from model self-assessment.
+
+Beyond the studied systems, we used generative AI tools for tasks with recommended disclosure: editing the text for readability, drafting parts of the paper sections, creating and modifying figures, and writing code for plotting and \LaTeX{} formatting.
+We have not used generative AI tools for tasks with required disclosure: generating synthetic datasets, developing the conceptual framework, proposing or refining hypotheses, designing the methodology or experiments, implementing the methods, cleaning or reformatting datasets, or interpreting results; the remaining required-disclosure tasks (mathematical claims and proofs, translation, and qualitative data analysis) are not applicable to this work.
+
+We have reviewed all AI-assisted work: every AI-edited passage was checked by the authors, and the figure scripts read their values directly from the result tables in the appendix, so plotted numbers were verified against the tables.
+We take responsibility for the final content of this work, including text, claims, and artifacts produced with the aid of generative AI.
+
+\section*{Ethics Statement}
+
+This work involves no human subjects or personal data.
+All experiments use publicly available benchmarks: AppWorld runs in a simulated environment with fictitious users and applications, and Formula and FinanceGym are built on public financial documents.
+The agents execute code only inside AppWorld's simulated environment, and their outputs on the financial benchmarks are used solely for evaluation and do not constitute investment advice.
+The agents are evaluated only in these benchmark settings and are not deployed.
+
+\section*{Reproducibility Statement}
+
+Section~\ref{sec:setup} specifies the models (with links to the open-weight checkpoints), the benchmarks and their test splits, and the evaluation protocol, including the online setting and the number of runs behind every reported mean and standard deviation.
+Algorithms~\ref{alg:remo} and~\ref{alg:autogov} give the complete control flow of ReMo and AutoGovern, and Appendix~\ref{app:memory-check} defines \textsc{Probe} and \textsc{MemoryCheck} together with the parameter values used in all experiments.
+The implementation details needed to reproduce the runs are collected in Appendix~\ref{app:impl}, which gives the model serving and decoding settings, and in Appendix~\ref{app:prompts}, which reproduces every prompt used in the experiments.
+The critic metrics used in Section~\ref{sec:finding2} are defined in the text.
+Appendix~\ref{app:cost} reports full results with token cost and standard deviations for every configuration, Appendix~\ref{app:financegym} the full FinanceGym leaderboard, Appendix~\ref{app:memory-freeze} the learn-then-freeze results for all refinement budgets, and Appendix~\ref{app:autogov} the full AutoGovern results.
+The code will be released upon publication.
+
+
+
+\section{Implementation Details}
+\label{app:impl}
+
+This section gives the serving and decoding settings shared by all experiments; all prompts are reproduced in Appendix~\ref{app:prompts}.
+
+All experiments run on four H100 GPUs.
+The three models are served with vLLM~0.23.0 from their public checkpoints with a context window of 131{,}072 tokens.
+On Formula and AppWorld, the solver, critic, and consolidator are chat-completion calls with a completion limit of 8{,}192 tokens, and the server returns the model's complete reply.
+On FinanceGym, the harness runs with its own settings (16{,}384 completion tokens for the research agent and 8{,}192 for its page reader) and with the server's tool-calling parser enabled, and the critic uses a 2{,}048-token limit.
+
+\section{Full Results with Token Cost}
+\label{app:cost}
+
+This section reports the performance of every configuration together with its token cost.
+Cost is the total number of prompt and completion tokens consumed per task on AppWorld and per question on Formula, reported in thousands.
+
+\begin{table}[htbp]
+\centering
+\setlength{\tabcolsep}{4pt}
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{llllllllll}
+\toprule
+& \multicolumn{3}{c}{\texttt{gpt-oss-120b}} & \multicolumn{3}{c}{\texttt{gpt-oss-20b}} & \multicolumn{3}{c}{\texttt{Qwen3.5-27B}} \\
+\cmidrule(lr){2-4} \cmidrule(lr){5-7} \cmidrule(lr){8-10}
+Configuration & TGC $\uparrow$ & SGC $\uparrow$ & Cost $\downarrow$ & TGC $\uparrow$ & SGC $\uparrow$ & Cost $\downarrow$ & TGC $\uparrow$ & SGC $\uparrow$ & Cost $\downarrow$ \\
+\midrule
+ReAct ($K{=}1$) & 43.1 \sd{0.8} & 21.8 \sd{2.3} & 108 \sd{4} & 2.9 \sd{1.7} & 0.4 \sd{0.8} & 171 \sd{4} & 33.3 \sd{0.7} & 22.1 \sd{1.0} & 137 \sd{3} \\
+Refinement only ($K{=}2$) & 52.6 \sd{4.4} & 31.0 \sd{5.7} & 163 \sd{14} & 3.2 \sd{1.2} & 0.6 \sd{1.0} & 439 \sd{6} & 60.2 \sd{2.2} & 38.9 \sd{5.0} & 265 \sd{8} \\
+Refinement only ($K{=}3$) & 51.9 \sd{2.6} & 29.3 \sd{3.0} & 177 \sd{7} & 7.6 \sd{1.0} & 1.8 \sd{1.8} & 628 \sd{34} & 64.7 \sd{2.7} & 47.8 \sd{2.3} & 283 \sd{14} \\
+Memory only ($K{=}1$) & 56.9 \sd{2.4} & 40.5 \sd{3.7} & 475 \sd{21} & 10.1 \sd{1.8} & 3.0 \sd{1.0} & 345 \sd{24} & 73.8 \sd{3.2} & 58.2 \sd{5.1} & 308 \sd{13} \\
+ReMo ($K{=}2$) & 61.3 \sd{2.1} & 43.5 \sd{4.1} & 637 \sd{51} & \textbf{16.1} \sd{2.4} & \textbf{4.8} \sd{2.7} & 918 \sd{71} & \textbf{75.7} \sd{3.4} & \textbf{62.1} \sd{4.8} & 343 \sd{7} \\
+ReMo ($K{=}3$) & \textbf{64.1} \sd{2.1} & \textbf{48.2} \sd{3.8} & 687 \sd{53} & 13.1 \sd{1.5} & 4.3 \sd{2.0} & 1183 \sd{145} & 73.5 \sd{4.5} & 58.6 \sd{5.6} & 368 \sd{12} \\
+\bottomrule
+\end{tabular}
+}
+\caption{AppWorld \texttt{test\_normal}: TGC and SGC (\%), and total token cost (prompt + completion) per task in thousands, mean (standard deviation) over five runs. Best TGC and SGC per model in bold.}
+\label{tab:main-results}
+\end{table}
+
+\begin{table}[htbp]
+\centering
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{lllllll}
+\toprule
+& \multicolumn{3}{c}{\texttt{gpt-oss-120b}} & \multicolumn{3}{c}{\texttt{Qwen3.5-27B}} \\
+\cmidrule(lr){2-4} \cmidrule(lr){5-7}
+Configuration & TGC $\uparrow$ & SGC $\uparrow$ & Cost $\downarrow$ & TGC $\uparrow$ & SGC $\uparrow$ & Cost $\downarrow$ \\
+\midrule
+ReAct ($K{=}1$) & 28.4 \sd{1.2} & 8.2 \sd{1.7} & 177 \sd{3} & 20.2 \sd{0.6} & 12.8 \sd{0.8} & 173 \sd{9} \\
+Refinement only ($K{=}2$) & 34.3 \sd{1.8} & 11.7 \sd{2.2} & 244 \sd{17} & 47.0 \sd{1.5} & 31.6 \sd{1.2} & 383 \sd{17} \\
+Refinement only ($K{=}3$) & 37.4 \sd{0.9} & 14.1 \sd{1.5} & 300 \sd{4} & 50.3 \sd{1.0} & 34.1 \sd{1.6} & 450 \sd{30} \\
+Memory only ($K{=}1$) & 42.7 \sd{4.7} & 21.2 \sd{1.2} & 923 \sd{68} & 70.8 \sd{2.2} & 56.0 \sd{3.3} & 476 \sd{105} \\
+ReMo ($K{=}2$) & 41.9 \sd{2.6} & 22.0 \sd{2.9} & 1200 \sd{84} & \textbf{75.7} \sd{1.8} & \textbf{63.2} \sd{2.6} & 561 \sd{36} \\
+ReMo ($K{=}3$) & \textbf{43.5} \sd{1.9} & \textbf{23.6} \sd{2.9} & 1386 \sd{73} & 73.6 \sd{1.0} & 59.3 \sd{2.2} & 562 \sd{19} \\
+\bottomrule
+\end{tabular}
+\caption{AppWorld \texttt{test\_challenge}, in the format of Table~\ref{tab:main-results}.}
+\label{tab:challenge-results}
+\end{table}
+
+\begin{table}[htbp]
+\centering
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{lllllll}
+\toprule
+& \multicolumn{2}{c}{\texttt{gpt-oss-120b}} & \multicolumn{2}{c}{\texttt{gpt-oss-20b}} & \multicolumn{2}{c}{\texttt{Qwen3.5-27B}} \\
+\cmidrule(lr){2-3} \cmidrule(lr){4-5} \cmidrule(lr){6-7}
+Configuration & Acc. $\uparrow$ & Cost $\downarrow$ & Acc. $\uparrow$ & Cost $\downarrow$ & Acc. $\uparrow$ & Cost $\downarrow$ \\
+\midrule
+ReAct ($K{=}1$) & 67.7 \sd{2.1} & 1.1 \sd{0.0} & 66.7 \sd{1.0} & 1.2 \sd{0.0} & 71.1 \sd{0.5} & 2.4 \sd{0.1} \\
+Refinement only ($K{=}2$) & 69.0 \sd{0.9} & 3.8 \sd{0.1} & 66.5 \sd{1.3} & 4.3 \sd{0.0} & 71.6 \sd{0.8} & 2.4 \sd{0.1} \\
+Refinement only ($K{=}3$) & 68.3 \sd{0.6} & 6.5 \sd{0.1} & 66.0 \sd{0.5} & 7.5 \sd{0.1} & 71.8 \sd{0.4} & 2.5 \sd{0.1} \\
+Refinement only ($K{=}4$) & 67.5 \sd{0.0} & 9.2 \sd{0.2} & 67.5 \sd{2.2} & 10.4 \sd{0.2} & 72.4 \sd{0.4} & 2.4 \sd{0.1} \\
+Refinement only ($K{=}5$) & 69.2 \sd{0.3} & 12.0 \sd{0.2} & 68.5 \sd{1.5} & 13.6 \sd{0.1} & 71.9 \sd{0.7} & 2.5 \sd{0.1} \\
+Memory only ($K{=}1$) & 71.5 \sd{0.5} & 16.7 \sd{0.8} & 68.0 \sd{3.5} & 15.3 \sd{2.0} & 70.7 \sd{5.8} & 17.5 \sd{2.3} \\
+ReMo ($K{=}2$) & \textbf{73.8} \sd{2.0} & 17.5 \sd{1.9} & 68.5 \sd{1.5} & 17.2 \sd{0.3} & 71.3 \sd{6.1} & 20.4 \sd{1.3} \\
+ReMo ($K{=}3$) & 72.5 \sd{0.5} & 17.8 \sd{1.5} & 69.0 \sd{4.6} & 15.8 \sd{1.0} & 71.8 \sd{2.8} & 19.0 \sd{1.9} \\
+ReMo ($K{=}4$) & 72.5 \sd{1.0} & 18.2 \sd{2.4} & 69.2 \sd{2.1} & 16.1 \sd{2.2} & \textbf{73.0} \sd{3.5} & 20.5 \sd{2.7} \\
+ReMo ($K{=}5$) & 72.7 \sd{0.3} & 19.0 \sd{0.4} & \textbf{71.2} \sd{2.1} & 16.9 \sd{1.7} & 71.0 \sd{4.0} & 20.1 \sd{1.4} \\
+\bottomrule
+\end{tabular}
+\caption{Formula: accuracy (\%) and total token cost (prompt + completion) per task in thousands, mean (standard deviation) over five runs. Best accuracy per model in bold.}
+\label{tab:formula}
+\end{table}
+
+\section{Full FinanceGym Leaderboard}
+\label{app:financegym}
+
+For completeness, Table~\ref{tab:financegym-full} reports the full FinanceGym leaderboard corresponding to the selected results presented in the main text. We report the overall rubric score, its pre-cutoff and post-cutoff components, and standard error. Public leaderboard results are from the \href{https://financegym.github.io/}{FinanceGym leaderboard}.
+
+\begin{table}[htbp]
+\centering
+\setlength{\tabcolsep}{4pt}
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{lllllll}
+\toprule
+\# & Model & Scaffold & Overall $\uparrow$ & Pre-cutoff & Post-cutoff & SE \\
+\midrule
+1 & \texttt{Claude-Opus-5} & FinanceHarness & 44.9 & 63.8 & 15.7 & 0.9 \\
+2 & \texttt{Claude-Opus-4.7} & FinanceHarness & 40.0 & 57.9 & 12.6 & 0.9 \\
+3 & \texttt{Claude-Opus-4.8} & FinanceHarness & 38.3 & 55.2 & 11.9 & 0.9 \\
+4 & \texttt{Gemini-3.1-Pro} & FinanceHarness & 35.0 & 50.5 & 11.5 & 0.8 \\
+5 & \texttt{Gemini-3-Flash} & FinanceHarness & 34.9 & 50.4 & 10.6 & 0.8 \\
+6 & \texttt{Gemini-3.5-Flash-Lite} & FinanceHarness & 34.2 & 48.6 & 11.7 & 0.9 \\
+7 & \texttt{Claude-Opus-4.7} & ReAct & 34.1 & 50.1 & 9.9 & 0.8 \\
+8 & \texttt{Gemini-3.1-Pro} & ReAct & 33.2 & 46.8 & 12.8 & 0.7 \\
+\rowcolor{black!8} 9 & \texttt{gpt-oss-120b} & FinanceHarness + ReMo & 32.8 & 48.1 & 9.0 & 0.9 \\
+10 & \texttt{Qwen3.6-27B} & FinanceHarness & 32.4 & 45.7 & 11.8 & 0.8 \\
+11 & \texttt{gpt-oss-120b} & FinanceHarness & 31.9 & 47.0 & 8.1 & 0.7 \\
+12 & \texttt{GPT-5.5} & ReAct & 31.8 & 47.5 & 8.0 & 0.7 \\
+13 & \texttt{Gemini-3-Flash} & TTD-DR & 31.5 & 45.5 & 9.8 & 0.7 \\
+14 & \texttt{GLM-5} & ReAct & 30.4 & 44.7 & 8.5 & 0.9 \\
+15 & \texttt{Gemini-3-Flash} & GPT-Researcher & 30.4 & 42.2 & 12.0 & 0.8 \\
+16 & \texttt{Gemini-3-Flash} & ReAct & 30.2 & 43.7 & 9.8 & 0.7 \\
+17 & \texttt{DeepSeek-v3.2} & ReAct & 28.9 & 42.4 & 8.4 & 0.8 \\
+18 & \texttt{Tongyi-DR-30B-A3B} & self-contained & 28.2 & 39.7 & 10.7 & 0.8 \\
+19 & \texttt{Gemini-3-Flash} & deepagents & 28.1 & 40.7 & 8.6 & 1.1 \\
+20 & \texttt{Gemini-3-Flash} & OpenClaw & 27.7 & 40.2 & 8.3 & 0.7 \\
+21 & \texttt{Gemini-3-Flash} & STORM & 27.4 & 39.3 & 9.4 & 0.6 \\
+22 & \texttt{OpenResearcher} & self-contained & 27.2 & 39.9 & 8.1 & 0.7 \\
+23 & \texttt{Qwen3-235B-A22B} & ReAct & 26.8 & 39.7 & 7.3 & 0.7 \\
+24 & \texttt{Gemma-4-26B} & ReAct & 25.7 & 37.6 & 7.7 & 0.6 \\
+25 & \texttt{MiroThinker-1.7-mini} & self-contained & 21.2 & 29.6 & 7.8 & 0.6 \\
+26 & \texttt{gpt-oss-120b} & ReAct & 18.7 & 27.8 & 5.2 & 0.8 \\
+\bottomrule
+\end{tabular}
+}
+\caption{Full FinanceGym leaderboard. We report the overall rubric score (\%), its pre-cutoff and post-cutoff components, and standard error. Results are compared with entries from the \href{https://financegym.github.io/}{public FinanceGym leaderboard}.}
+\label{tab:financegym-full}
+\end{table}
+
+\section{Additional Memory Freezing Results}
+\label{app:memory-freeze}
+
+Tables~\ref{tab:appworld-transfer} and~\ref{tab:formula-transfer} give the full learn-then-freeze results summarized in Figure~\ref{fig:learn-freeze}, for all refinement budgets $K{=}1,\dots,5$, together with the resulting memory sizes. For Formula, Table~\ref{tab:formula-transfer} additionally scores each freeze point on the questions that follow it, isolating the effect of the updates that freezing forgoes. Freezing after 50 questions can still be premature, while freezing after 100 or 150 questions generally preserves performance despite substantially smaller memory, further supporting the observation that the marginal value of memory updates diminishes as the stream progresses.
+
+\begin{table}[htbp]
+\centering
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{llllll}
+\toprule
+& $K{=}1$ & $K{=}2$ & $K{=}3$ & $K{=}4$ & $K{=}5$ \\
+\midrule
+\multicolumn{6}{l}{\textit{Whole-run TGC (\%)}} \\
+No memory
+& 43.1 \sd{0.8}
+& 52.6 \sd{4.4}
+& 51.9 \sd{2.6}
+& 56.3 \sd{3.0}
+& 55.3 \sd{3.1} \\
+Online
+& \textbf{56.9} \sd{2.4}
+& 61.3 \sd{2.1}
+& 64.1 \sd{2.1}
+& 60.1 \sd{1.8}
+& 59.3 \sd{2.3} \\
+Frozen after 90
+& 56.3 \sd{1.2}
+& \textbf{62.5} \sd{3.3}
+& \textbf{64.3} \sd{3.3}
+& \textbf{60.7} \sd{3.1}
+& \textbf{59.9} \sd{1.8} \\
+\midrule
+\multicolumn{6}{l}{\textit{Whole-run SGC (\%)}} \\
+No memory
+& 21.8 \sd{2.3}
+& 31.0 \sd{5.7}
+& 29.3 \sd{3.0}
+& 37.5 \sd{1.8}
+& 33.9 \sd{4.7} \\
+Online
+& \textbf{40.5} \sd{3.7}
+& 43.5 \sd{4.1}
+& \textbf{48.2} \sd{3.8}
+& \textbf{46.4} \sd{1.8}
+& 41.1 \sd{8.2} \\
+Frozen after 90
+& 38.7 \sd{2.7}
+& \textbf{45.8} \sd{4.5}
+& \textbf{48.2} \sd{7.1}
+& 44.6 \sd{3.6}
+& \textbf{41.7} \sd{5.7} \\
+\midrule
+\multicolumn{6}{l}{\textit{Freeze after 90: TGC on last 78 tasks (\%)}} \\
+No memory
+& 38.2 \sd{2.3}
+& 47.9 \sd{2.0}
+& 47.4 \sd{3.6}
+& 52.1 \sd{0.7}
+& 49.6 \sd{4.1} \\
+Online
+& \textbf{50.0} \sd{4.6}
+& 53.4 \sd{4.1}
+& 56.9 \sd{3.1}
+& 54.7 \sd{2.7}
+& 51.7 \sd{4.5} \\
+Frozen
+& 48.7 \sd{1.3}
+& \textbf{56.0} \sd{0.7}
+& \textbf{57.4} \sd{4.8}
+& \textbf{56.0} \sd{4.1}
+& \textbf{53.0} \sd{3.2} \\
+\midrule
+\multicolumn{6}{l}{\textit{Freeze after 90: SGC on last 78 tasks (\%)}} \\
+No memory
+& 18.5 \sd{4.2}
+& 25.6 \sd{5.9}
+& 27.7 \sd{3.2}
+& 35.9 \sd{2.2}
+& 29.5 \sd{4.4} \\
+Online
+& \textbf{37.2} \sd{2.2}
+& 37.2 \sd{2.2}
+& \textbf{43.1} \sd{4.2}
+& \textbf{46.2} \sd{3.8}
+& 39.7 \sd{9.7} \\
+Frozen
+& 33.3 \sd{4.4}
+& \textbf{42.3} \sd{3.8}
+& \textbf{43.1} \sd{8.3}
+& 42.3 \sd{7.7}
+& \textbf{41.0} \sd{4.4} \\
+\midrule
+\multicolumn{6}{l}{\textit{Memory size ($\times 10^3$ tokens)}} \\
+Frozen after 90
+& 19.2 \sd{0.3}
+& 23.1 \sd{1.0}
+& 23.2 \sd{2.0}
+& 23.5 \sd{1.7}
+& 23.5 \sd{1.5} \\
+Online after 168
+& 39.6 \sd{2.2}
+& 48.6 \sd{3.5}
+& 46.7 \sd{1.8}
+& 47.9 \sd{3.5}
+& 47.2 \sd{2.8} \\
+\bottomrule
+\end{tabular}
+\caption{
+Learn-then-freeze on AppWorld \texttt{test\_normal} with \texttt{gpt-oss-120b}.
+The frozen arm updates memory on the first 90 of 168 tasks and keeps it fixed for the remaining 78 tasks, corresponding to 26 complete scenarios.
+Online continues updating memory throughout.
+We report whole-run performance, performance on the post-freeze suffix, and final memory size.
+Frozen and Online share the same first 90 task executions, so their differences arise only from the post-freeze suffix.
+}
+\label{tab:appworld-transfer}
+\end{table}
+
+
+\begin{table}[htbp]
+\centering
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{llllll}
+\toprule
+& $K{=}1$ & $K{=}2$ & $K{=}3$ & $K{=}4$ & $K{=}5$ \\
+\midrule
+
+\multicolumn{6}{l}{\textit{Whole-run accuracy (\%)}} \\
+No memory
+& 67.7 \sd{2.1}
+& 69.0 \sd{0.9}
+& 68.3 \sd{0.6}
+& 67.5 \sd{0.0}
+& 69.2 \sd{0.3} \\
+Online
+& 71.5 \sd{0.5}
+& \textbf{73.8} \sd{2.0}
+& 72.5 \sd{0.5}
+& 72.5 \sd{1.0}
+& 72.7 \sd{0.3} \\
+Frozen after 50
+& 69.5 \sd{2.0}
+& 73.0 \sd{0.0}
+& 71.5 \sd{1.3}
+& 73.5 \sd{1.3}
+& 72.7 \sd{0.6} \\
+Frozen after 100
+& \textbf{72.7} \sd{1.0}
+& 71.7 \sd{2.0}
+& \textbf{73.5} \sd{0.5}
+& \textbf{74.5} \sd{1.5}
+& \textbf{74.5} \sd{0.5} \\
+Frozen after 150
+& 71.5 \sd{2.2}
+& 70.7 \sd{1.5}
+& 73.0 \sd{1.3}
+& 73.8 \sd{0.8}
+& 74.0 \sd{0.5} \\
+
+\midrule
+\multicolumn{6}{l}{\textit{Freeze after 50: accuracy on last 150 questions (\%)}} \\
+No memory
+& 68.0 \sd{1.8}
+& 69.6 \sd{1.4}
+& 68.4 \sd{0.8}
+& 67.6 \sd{0.4}
+& 69.6 \sd{0.8} \\
+Online
+& \textbf{73.3} \sd{0.0}
+& \textbf{75.3} \sd{2.3}
+& \textbf{74.0} \sd{0.7}
+& 73.8 \sd{0.8}
+& \textbf{74.2} \sd{0.4} \\
+Frozen
+& 70.4 \sd{2.0}
+& 74.4 \sd{1.4}
+& 72.4 \sd{1.7}
+& \textbf{75.3} \sd{2.0}
+& \textbf{74.2} \sd{1.4} \\
+
+\midrule
+\multicolumn{6}{l}{\textit{Freeze after 100: accuracy on last 100 questions (\%)}} \\
+No memory
+& 64.7 \sd{2.1}
+& 68.3 \sd{2.5}
+& 67.0 \sd{1.0}
+& 65.0 \sd{1.0}
+& 66.0 \sd{0.0} \\
+Online
+& 70.3 \sd{1.2}
+& \textbf{74.0} \sd{3.5}
+& 72.3 \sd{1.5}
+& 71.7 \sd{0.6}
+& 72.7 \sd{1.5} \\
+Frozen
+& \textbf{73.0} \sd{2.0}
+& 70.7 \sd{3.1}
+& \textbf{74.0} \sd{1.7}
+& \textbf{75.7} \sd{1.5}
+& \textbf{74.7} \sd{0.6} \\
+
+\midrule
+\multicolumn{6}{l}{\textit{Freeze after 150: accuracy on last 50 questions (\%)}} \\
+No memory
+& 60.0 \sd{2.0}
+& 62.7 \sd{5.0}
+& 64.0 \sd{2.0}
+& 60.7 \sd{3.1}
+& 64.7 \sd{1.2} \\
+Online
+& \textbf{60.7} \sd{1.2}
+& \textbf{64.7} \sd{4.2}
+& 64.0 \sd{2.0}
+& 62.7 \sd{1.2}
+& 65.3 \sd{1.2} \\
+Frozen
+& \textbf{60.7} \sd{2.3}
+& 62.7 \sd{5.0}
+& \textbf{65.3} \sd{4.2}
+& \textbf{67.3} \sd{4.6}
+& \textbf{68.7} \sd{2.3} \\
+
+\midrule
+\multicolumn{6}{l}{\textit{Memory size ($\times 10^3$ tokens)}} \\
+Frozen after 50
+& 3.9 \sd{0.4}
+& 3.7 \sd{0.2}
+& 4.1 \sd{0.4}
+& 4.0 \sd{0.3}
+& 3.8 \sd{0.3} \\
+Frozen after 100
+& 7.1 \sd{0.5}
+& 7.4 \sd{0.8}
+& 7.4 \sd{0.5}
+& 6.6 \sd{0.2}
+& 8.5 \sd{0.2} \\
+Frozen after 150
+& 10.8 \sd{1.4}
+& 10.5 \sd{0.2}
+& 11.4 \sd{1.4}
+& 10.4 \sd{0.6}
+& 9.6 \sd{0.4} \\
+Online after 200
+& 13.1 \sd{1.1}
+& 12.7 \sd{1.6}
+& 12.9 \sd{1.3}
+& 13.1 \sd{1.8}
+& 14.2 \sd{0.6} \\
+\bottomrule
+\end{tabular}
+\caption{Learn-then-freeze on Formula with \texttt{gpt-oss-120b}. Frozen arms update memory on the first 50, 100, or 150 of the 200 questions and keep it fixed thereafter; the online arm keeps updating throughout. We report accuracy over the whole 200-question stream, accuracy on the questions after each freeze point, and the resulting memory size. Averaged over five runs.}
+\label{tab:formula-transfer}
+\end{table}
+\section{Additional Implementation Details of AutoGovern}
+\label{app:memory-check}
+
+This section provides additional implementation details for the memory governance used in Algorithm~\ref{alg:autogov}.
+We first describe how \textsc{Probe} allows frozen memory to reopen, and then specify how \textsc{MemoryCheck} determines when memory growth should be suspended.
+
+\textbf{Probe.}
+Memory freezing is reversible because later tasks may contain experiences that make further memory growth useful again.
+AutoGovern therefore designates every $P$-th task in the original task stream as a probe.
+For an admitted task with stream index $i$, we define its memory-demand signal as
+\[
+d_i
+=
+g_{\mathrm{sto}}
+\lor
+\mathrm{cites}(\rho,M),
+\]
+where $g_{\mathrm{sto}}$ indicates that the current experience contains new reusable information worth storing, and $\mathrm{cites}(\rho,M)$ indicates that the experience refers to information already represented in memory.
+Thus, $d_i$ captures either demand for a new memory update or evidence that existing memory remains relevant.
+
+When memory is frozen, a probe reopens it only if the probe task is admitted and its experience is judged worth storing, i.e., $g_{\mathrm{sto}}$ is positive.
+An experience that merely refers to existing memory therefore contributes to the demand signal but does not by itself reopen memory.
+Once reopened, the storage decision is applied normally, so the probe experience is consolidated.
+
+Formally,
+\[
+\textsc{Probe}(i,g_{\mathrm{sto}})
+=
+\mathbf{1}[i \bmod P = 0]
+\land
+g_{\mathrm{sto}}.
+\]
+
+\textbf{MemoryCheck.}
+While \textsc{Probe} determines when frozen memory may reopen, \textsc{MemoryCheck} determines when continued memory growth should be suspended.
+AutoGovern maintains a sliding window $D$ containing the memory-demand signals of the most recent $W$ admitted tasks.
+Only admitted tasks contribute to this window because rejected tasks are not eligible to update memory in the ReMo workflow.
+After each admitted task is processed, its demand signal $d_i$ is appended to $D$, and only the most recent $W$ signals are retained.
+
+Importantly, \textsc{MemoryCheck} tracks memory demand rather than realized memory writes.
+This keeps the signal observable even while memory is frozen.
+If the check instead counted actual writes, freezing would itself drive the observed write rate to zero and could make the frozen state self-sustaining.
+
+Once the window is full, AutoGovern freezes memory when recent memory demand falls below a threshold $\theta$:
+\[
+|D| = W
+\qquad\text{and}\qquad
+\sum_{d \in D} d < \theta W.
+\]
+The resulting frozen state applies to subsequent tasks.
+Frozen memory remains available to the solver as context, but no new experience is consolidated until a later probe reopens memory.
+
+We use $W=P=20$ and $\theta=0.1$ throughout.
+Thus, \textsc{MemoryCheck} freezes memory when fewer than two of the most recent 20 admitted tasks exhibit memory demand, while \textsc{Probe} checks for renewed storage demand every 20 tasks in the original stream.
+Together, the two mechanisms allow AutoGovern to suspend memory growth when recent demand remains low and resume it when useful updates reappear later in the stream.
+
+\section{Additional AutoGovern Results}
+\label{app:autogov}
+
+This section reports the full comparison between ReMo and AutoGovern, a comparison with ACE and Dynamic Cheatsheet (Tables~\ref{tab:sota}-\ref{tab:sota-formula}), and a component ablation of AutoGovern (Table~\ref{tab:autogov-components}). Tables~\ref{tab:autogov-normal}-\ref{tab:autogov-formula} fix the refinement budget at $K{=}3$ and cover each benchmark with the models evaluated on it, reporting task performance, refinement rounds per task, final memory size, and total token cost (prompt + completion). Table~\ref{tab:appworld-k-autogov} varies $K$ from 1 to 5 for \texttt{gpt-oss-120b} on AppWorld \texttt{test\_normal}.
+
+\begin{table}[htbp]
+\centering
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{lllllll}
+\toprule
+& \multicolumn{2}{c}{\texttt{gpt-oss-120b}} & \multicolumn{2}{c}{\texttt{gpt-oss-20b}} & \multicolumn{2}{c}{\texttt{Qwen3.5-27B}} \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}\cmidrule(lr){6-7}
+& ReMo & AutoGovern & ReMo & AutoGovern & ReMo & AutoGovern \\
+\midrule
+TGC (\%) & 64.1 \sd{2.1} & \textbf{65.8} \sd{3.1} & 13.1 \sd{1.5} & \textbf{14.1} \sd{6.1} & 73.5 \sd{4.5} & \textbf{74.2} \sd{1.6} \\
+SGC (\%) & 48.2 \sd{3.8} & \textbf{49.6} \sd{4.8} & 4.3 \sd{2.0} & \textbf{6.0} \sd{2.7} & 58.6 \sd{5.6} & \textbf{62.1} \sd{3.0} \\
+Rounds & 1.26 \sd{0.03} & 1.19 \sd{0.03} & 2.35 \sd{0.07} & 2.33 \sd{0.18} & 1.11 \sd{0.03} & 1.08 \sd{0.02} \\
+Memory ($\times 10^3$) & 46.7 \sd{1.8} & \textbf{19.7} \sd{1.2} & 6.6 \sd{7.2} & \textbf{6.3} \sd{1.1} & 11.5 \sd{1.2} & \textbf{0.6} \sd{0.1} \\
+Tokens ($\times 10^3$) & 687 \sd{53} & \textbf{385} \sd{32} & 1183 \sd{145} & \textbf{905} \sd{212} & 368 \sd{12} & \textbf{257} \sd{12} \\
+\bottomrule
+\end{tabular}
+\caption{AppWorld \texttt{test\_normal}: ReMo vs.\ AutoGovern at $K{=}3$. TGC and SGC (\%), refinement rounds per task, final memory size, and total token cost (prompt + completion) per task, the last two in thousands of tokens; mean (standard deviation) over five runs. Higher performance and lower memory and token cost in bold.}
+\label{tab:autogov-normal}
+\end{table}
+
+\begin{table}[htbp]
+\centering
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lllll}
+\toprule
+& \multicolumn{2}{c}{\texttt{gpt-oss-120b}} & \multicolumn{2}{c}{\texttt{Qwen3.5-27B}} \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}
+& ReMo & AutoGovern & ReMo & AutoGovern \\
+\midrule
+TGC (\%) & 43.5 \sd{1.9} & \textbf{46.9} \sd{1.7} & \textbf{73.6} \sd{1.0} & 72.4 \sd{1.7} \\
+SGC (\%) & 23.6 \sd{2.9} & \textbf{25.7} \sd{3.1} & \textbf{59.3} \sd{2.2} & 58.0 \sd{2.9} \\
+Rounds & 1.27 \sd{0.04} & 1.38 \sd{0.04} & 1.11 \sd{0.03} & 1.05 \sd{0.02} \\
+Memory ($\times 10^3$) & 59.7 \sd{0.4} & \textbf{38.9} \sd{1.0} & 24.3 \sd{5.0} & \textbf{22.2} \sd{4.0} \\
+Tokens ($\times 10^3$) & 1386 \sd{73} & \textbf{849} \sd{57} & 562 \sd{19} & \textbf{512} \sd{54} \\
+\bottomrule
+\end{tabular}
+\caption{AppWorld \texttt{test\_challenge}, in the format of Table~\ref{tab:autogov-normal}.}
+\label{tab:autogov-challenge}
+\end{table}
+
+\begin{table}[htbp]
+\centering
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{lllllll}
+\toprule
+& \multicolumn{2}{c}{\texttt{gpt-oss-120b}} & \multicolumn{2}{c}{\texttt{gpt-oss-20b}} & \multicolumn{2}{c}{\texttt{Qwen3.5-27B}} \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}\cmidrule(lr){6-7}
+& ReMo & AutoGovern & ReMo & AutoGovern & ReMo & AutoGovern \\
+\midrule
+Accuracy (\%) & \textbf{72.5} \sd{0.5} & 71.2 \sd{1.6} & 69.0 \sd{4.6} & \textbf{69.2} \sd{0.3} & 71.8 \sd{2.8} & \textbf{74.3} \sd{3.2} \\
+Rounds & 1.09 \sd{0.01} & 1.08 \sd{0.03} & 1.07 \sd{0.02} & 1.13 \sd{0.04} & 1.03 \sd{0.00} & 1.04 \sd{0.01} \\
+Memory ($\times 10^3$) & 12.9 \sd{1.3} & \textbf{4.6} \sd{0.1} & 10.5 \sd{0.7} & \textbf{3.4} \sd{0.2} & 13.1 \sd{1.2} & \textbf{1.5} \sd{0.4} \\
+Tokens ($\times 10^3$) & 17.8 \sd{1.5} & \textbf{10.4} \sd{0.1} & 15.8 \sd{1.0} & \textbf{9.0} \sd{0.5} & 19.0 \sd{1.9} & \textbf{5.4} \sd{0.7} \\
+\bottomrule
+\end{tabular}
+\caption{Formula, in the format of Table~\ref{tab:autogov-normal}, with accuracy (\%) in place of TGC and SGC and costs per task.}
+\label{tab:autogov-formula}
+\end{table}
+
+\begin{table}[htbp]
+\centering
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{llllll}
+\toprule
+& $K{=}1$ & $K{=}2$ & $K{=}3$ & $K{=}4$ & $K{=}5$ \\
+\midrule
+\multicolumn{6}{l}{\textit{TGC (\%)}} \\
+ReMo       & 56.9 \sd{2.4} & 61.3 \sd{2.1} & 64.1 \sd{2.1} & 60.1 \sd{1.8} & 59.3 \sd{2.3} \\
+AutoGovern & \textbf{61.7} \sd{3.6} & \textbf{63.7} \sd{7.2} & \textbf{65.8} \sd{3.1} & \textbf{67.3} \sd{4.3} & \textbf{61.7} \sd{0.9} \\
+\midrule
+\multicolumn{6}{l}{\textit{SGC (\%)}} \\
+ReMo       & 40.5 \sd{3.7} & 43.5 \sd{4.1} & 48.2 \sd{3.8} & 46.4 \sd{1.8} & 41.1 \sd{8.2} \\
+AutoGovern & \textbf{45.9} \sd{5.1} & \textbf{47.6} \sd{7.4} & \textbf{49.6} \sd{4.8} & \textbf{48.8} \sd{5.1} & \textbf{45.2} \sd{1.0} \\
+\midrule
+\multicolumn{6}{l}{\textit{Rounds per task}} \\
+ReMo       & 1.00 \sd{0.00} & 1.18 \sd{0.04} & 1.26 \sd{0.03} & 1.28 \sd{0.07} & 1.30 \sd{0.06} \\
+AutoGovern & 1.00 \sd{0.00} & 1.15 \sd{0.03} & 1.19 \sd{0.03} & 1.21 \sd{0.06} & 1.23 \sd{0.03} \\
+\midrule
+\multicolumn{6}{l}{\textit{Memory tokens ($\times 10^3$)}} \\
+ReMo       & 39.6 \sd{2.2} & 48.6 \sd{3.5} & 46.7 \sd{1.8} & 47.9 \sd{3.5} & 47.2 \sd{2.8} \\
+AutoGovern & \textbf{17.1} \sd{1.1} & \textbf{19.4} \sd{0.7} & \textbf{19.7} \sd{1.2} & \textbf{20.6} \sd{1.7} & \textbf{20.3} \sd{3.5} \\
+\midrule
+\multicolumn{6}{l}{\textit{Tokens per task ($\times 10^3$)}} \\
+ReMo       & 475 \sd{21} & 637 \sd{51} & 687 \sd{53} & 696 \sd{48} & 738 \sd{76} \\
+AutoGovern & \textbf{291} \sd{37} & \textbf{383} \sd{42} & \textbf{385} \sd{32} & \textbf{393} \sd{49} & \textbf{402} \sd{15} \\
+\bottomrule
+\end{tabular}
+\caption{AppWorld \texttt{test\_normal} with \texttt{gpt-oss-120b}: ReMo vs.\ AutoGovern for refinement budgets $K{=}1,\dots,5$, in the format of Table~\ref{tab:autogov-normal}.}
+\label{tab:appworld-k-autogov}
+\end{table}
+
+
+\textbf{Comparison with adaptive memory baselines.}
+We further compare AutoGovern with ACE and Dynamic Cheatsheet (DC), two adaptive memory methods, using the same base models.
+On AppWorld \texttt{test\_normal}, AutoGovern achieves the highest TGC and SGC for all three models.
+With \texttt{gpt-oss-120b}, it improves TGC from 57.4 with ACE and 58.2 with DC to 65.8, while using fewer tokens than ACE (385k vs.\ 560k) but more than the more aggressively compressed DC memory (191k).
+A similar pattern holds for \texttt{gpt-oss-20b}: AutoGovern provides substantially higher task performance, although at higher token cost than both memory baselines.
+For \texttt{Qwen3.5-27B}, AutoGovern improves both performance and efficiency, reaching 74.2 TGC and 62.1 SGC with only 257k tokens per task, compared with 342k for ACE and 428k for DC.
+
+The harder \texttt{test\_challenge} split shows the same general trade-off.
+AutoGovern obtains the highest TGC for both evaluated models and the highest SGC with \texttt{gpt-oss-120b}.
+DC remains substantially cheaper for \texttt{gpt-oss-120b}, but this comes with lower task performance, while AutoGovern reduces cost relative to ACE and improves both TGC and SGC.
+With \texttt{Qwen3.5-27B}, AutoGovern achieves 72.4 TGC at 512k tokens, compared with 71.8 at 647k for ACE and 68.4 at 493k for DC; its SGC is slightly below ACE but above DC.
+
+On Formula, AutoGovern performs more favorably on both axes.
+Across all three models, it achieves the highest accuracy while also producing the smallest final memory and the lowest token cost.
+For example, with \texttt{gpt-oss-120b}, AutoGovern reaches 71.2\% accuracy using 10.4k tokens per question, compared with 63.0\% and 48.6k tokens for ACE and 54.7\% and 28.5k tokens for DC.
+Overall, these comparisons suggest that AutoGovern is not merely a more aggressive memory-compression strategy: on AppWorld it generally trades somewhat more computation than DC for higher task performance, while on Formula it improves both performance and inference efficiency over the two adaptive memory baselines.
+
+Table~\ref{tab:autogov-components} separates AutoGovern's two groups of decisions on AppWorld \texttt{test\_normal} with \texttt{gpt-oss-120b} at $K{=}3$: refinement governance ($g_{\mathrm{ref}}$ alone) and memory governance ($g_{\mathrm{sto}}$ together with the memory freeze).
+
+
+\begin{table}[htbp]
+\centering
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lllll}
+\toprule
+& TGC (\%) & SGC (\%) & Memory ($\times 10^3$) & Tokens ($\times 10^3$) \\
+\midrule
+\multicolumn{5}{l}{\texttt{gpt-oss-120b}} \\
+ACE & 40.1 \sd{2.9} & 19.7 \sd{2.4} & 59.6 \sd{0.4} & 1098 \sd{24} \\
+DC & 39.4 \sd{3.1} & 19.3 \sd{4.5} & \textbf{1.3} \sd{0.2} & \textbf{274} \sd{16} \\
+AutoGovern & \textbf{46.9} \sd{1.7} & \textbf{25.7} \sd{3.1} & 38.9 \sd{1.0} & 849 \sd{57} \\
+\midrule
+\multicolumn{5}{l}{\texttt{Qwen3.5-27B}} \\
+ACE & 71.8 \sd{2.8} & \textbf{58.7} \sd{2.7} & 31.8 \sd{2.8} & 647 \sd{60} \\
+DC & 68.4 \sd{3.6} & 56.1 \sd{5.4} & \textbf{14.6} \sd{1.0} & \textbf{493} \sd{30} \\
+AutoGovern & \textbf{72.4} \sd{1.7} & 58.0 \sd{2.9} & 22.2 \sd{4.0} & 512 \sd{54} \\
+\bottomrule
+\end{tabular}
+\caption{AppWorld \texttt{test\_challenge}, in the format of Table~\ref{tab:sota}.}
+\label{tab:sota-challenge}
+\end{table}
+\begin{table}[htbp]
+\centering
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{llll}
+\toprule
+& Accuracy (\%) & Memory ($\times 10^3$) & Tokens ($\times 10^3$) \\
+\midrule
+\multicolumn{4}{l}{\texttt{gpt-oss-120b}} \\
+ACE & 63.0 \sd{0.8} & 21.2 \sd{2.1} & 48.6 \sd{3.9} \\
+DC & 54.7 \sd{1.7}$^{\dagger}$ & 10.8 \sd{3.6} & 28.5 \sd{6.1} \\
+AutoGovern & \textbf{71.2} \sd{1.6} & \textbf{4.6} \sd{0.1} & \textbf{10.4} \sd{0.1} \\
+\midrule
+\multicolumn{4}{l}{\texttt{gpt-oss-20b}} \\
+ACE & 67.3 \sd{1.3} & 14.7 \sd{1.5} & 39.9 \sd{4.0} \\
+DC & 65.7 \sd{1.4} & 6.4 \sd{3.0} & 23.1 \sd{3.9} \\
+AutoGovern & \textbf{69.2} \sd{0.3} & \textbf{3.4} \sd{0.2} & \textbf{9.0} \sd{0.5} \\
+\midrule
+\multicolumn{4}{l}{\texttt{Qwen3.5-27B}} \\
+ACE & 66.6 \sd{2.8} & 23.4 \sd{2.4} & 56.3 \sd{5.1} \\
+DC & 61.1 \sd{1.3} & 13.6 \sd{0.9} & 49.0 \sd{2.0} \\
+AutoGovern & \textbf{74.3} \sd{3.2} & \textbf{1.5} \sd{0.4} & \textbf{5.4} \sd{0.7} \\
+\bottomrule
+\end{tabular}
+\caption{Formula, in the format of Table~\ref{tab:sota}, with accuracy (\%) in place of TGC and SGC and costs per task.}
+\label{tab:sota-formula}
+\end{table}
+
+\begin{table}[htbp]
+\centering
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{llll}
+\toprule
+& TGC (\%) & SGC (\%) & Tokens ($\times 10^3$) \\
+\midrule
+ReMo & 64.1 \sd{2.1} & 48.2 \sd{3.8} & 687 \sd{53} \\
+$+\,g_{\mathrm{ref}}$ only & 64.5 \sd{2.5} & 48.6 \sd{4.0} & 650 \sd{50} \\
+$+\,g_{\mathrm{sto}}$ and freeze & 65.4 \sd{3.0} & 49.3 \sd{4.6} & 420 \sd{36} \\
+Full AutoGovern & \textbf{65.8} \sd{3.1} & \textbf{49.6} \sd{4.8} & \textbf{385} \sd{32} \\
+\bottomrule
+\end{tabular}
+\caption{AppWorld \texttt{test\_normal}: component ablation of AutoGovern with \texttt{gpt-oss-120b} at $K{=}3$. TGC and SGC (\%) and total token cost (prompt + completion) per task in thousands of tokens; mean (standard deviation) over five runs. Best values in bold.}
+\label{tab:autogov-components}
+\end{table}
+
+% \begin{table}[htbp]
+% \centering
+% \setlength{\tabcolsep}{4pt}
+% \begin{tabular}{llllll}
+% \toprule
+% & $K{=}1$ & $K{=}2$ & $K{=}3$ & $K{=}4$ & $K{=}5$ \\
+% \midrule
+% \multicolumn{6}{l}{\textit{Accuracy (\%)}} \\
+% ReMo       & \textbf{71.5} \sd{0.5} & \textbf{73.8} \sd{2.0} & \textbf{72.5} \sd{0.5} & \textbf{72.5} \sd{1.0} & \textbf{72.7} \sd{0.3} \\
+% AutoGovern & 71.3 \sd{1.0} & 69.0 \sd{1.3} & 71.2 \sd{1.6} & 70.3 \sd{2.0} & 71.2 \sd{0.3} \\
+% \midrule
+% \multicolumn{6}{l}{\textit{Rounds per task}} \\
+% ReMo       & 1.00 \sd{0.00} & 1.07 \sd{0.01} & 1.09 \sd{0.01} & 1.09 \sd{0.02} & 1.08 \sd{0.04} \\
+% AutoGovern & 1.00 \sd{0.00} & 1.07 \sd{0.01} & 1.08 \sd{0.03} & 1.08 \sd{0.04} & 1.11 \sd{0.03} \\
+% \midrule
+% \multicolumn{6}{l}{\textit{Memory tokens ($\times 10^3$)}} \\
+% ReMo       & 13.1 \sd{1.1} & 12.7 \sd{1.6} & 12.9 \sd{1.3} & 13.1 \sd{1.8} & 14.2 \sd{0.6} \\
+% AutoGovern & \textbf{5.0} \sd{0.3} & \textbf{4.5} \sd{0.5} & \textbf{4.6} \sd{0.1} & \textbf{5.0} \sd{0.3} & \textbf{4.9} \sd{0.4} \\
+% \midrule
+% \multicolumn{6}{l}{\textit{Tokens per task ($\times 10^3$)}} \\
+% ReMo       & 16.7 \sd{0.8} & 17.5 \sd{1.9} & 17.8 \sd{1.5} & 18.2 \sd{2.4} & 19.0 \sd{0.4} \\
+% AutoGovern & \textbf{10.2} \sd{0.3} & \textbf{10.3} \sd{0.5} & \textbf{10.4} \sd{0.1} & \textbf{11.0} \sd{0.5} & \textbf{11.0} \sd{0.5} \\
+% \bottomrule
+% \end{tabular}
+% \caption{Formula with \texttt{gpt-oss-120b}: ReMo vs.\ AutoGovern for refinement budgets $K{=}1,\dots,5$, in the format of Table~\ref{tab:autogov-formula}.}
+% \label{tab:formula-k-autogov}
+% \end{table}
+
+\clearpage
+\input{finance_appendix}
+
+\clearpage
+% ---- Appendix G is generated: prompts.json + render.py (kept with the figure sources, prompts_src/).
+% ---- Edit the prompts there and re-run render.py; the escaped text below is not meant for hand editing.
+\section{Prompts}
+\label{app:prompts}
+\raggedbottom
+
+The prompts used in all runs are reproduced below.
+Placeholders in braces are filled at run time, as noted before each listing; in the templates that use Python string formatting, doubled braces denote literal braces, and em dashes are shown as \pdtt{--}.
+Markdown emphasis and the user and assistant role labels are set in semibold; every character is reproduced as written.
+The AppWorld configurations without memory use AppWorld's official ReAct prompt unchanged, which is not reproduced; for the instruction prompt of the configurations with memory, the three demonstration episodes are omitted for space.
+The FinanceGym research agent runs with the harness's own prompts, so only the question template and the critic prompt are ours.
+
+\subsection{AppWorld}
+
+\begin{pdprompt}[lines before break=7]{Solver instructions}{(configurations with memory)}{AppWorld}
+\begin{pdnote}
+The template is rendered into alternating user and assistant turns; \pdttph{\{\{ playbook \}\}} is the memory, \pdttph{\{\{ main\_user \}\}} the supervisor's details, and \pdttph{\{\{ input\_str \}\}} the task instruction.
+\end{pdnote}\pdN
+\pdgap{4.5pt}
+\begin{pdcode}
+\pdL{2}{\pdB{USER}:}\pdN
+\pdL{2}{I\ am\ your\ supervisor\ and\ you\ are\ a\ super\ intelligent\ AI\ Assistant\ whose\ job\ is\ to\ achieve\ my\ day-to-day\ tasks\ completely\ autonomously.}
+\pdE
+\pdL{2}{To\ do\ this,\ you\ will\ need\ to\ interact\ with\ app/s\ (e.g.,\ spotify,\ venmo\ etc)\ using\ their\ associated\ APIs\ on\ my\ behalf.\ For\ this\ you\ will\ undertake\ a\ *multi-step\ conversation*\ using\ a\ python\ REPL\ environment.\ That\ is,\ you\ will\ write\ the\ python\ code\ and\ the\ environment\ will\ execute\ it\ and\ show\ you\ the\ result,\ based\ on\ which,\ you\ will\ write\ python\ code\ for\ the\ next\ step\ and\ so\ on,\ until\ you\textquotesingle{}ve\ achieved\ the\ goal.\ This\ environment\ will\ let\ you\ interact\ with\ app/s\ using\ their\ associated\ APIs\ on\ my\ behalf.}
+\pdE
+\pdL{2}{Here\ are\ three\ key\ APIs\ that\ you\ need\ to\ know\ to\ get\ more\ information}
+\pdE
+\pdL{2}{\#\ To\ get\ a\ list\ of\ apps\ that\ are\ available\ to\ you.}
+\pdE
+\pdL{2}{\pdbq{}\pdbq{}\pdbq{}python}\pdN
+\pdL{2}{print(apis.api\_docs.show\_app\_descriptions())}\pdN
+\pdL{2}{\pdbq{}\pdbq{}\pdbq{}}
+\pdE
+\pdL{2}{\#\ To\ get\ the\ list\ of\ apis\ under\ any\ app\ listed\ above,\ e.g.\ spotify}
+\pdE
+\pdL{2}{\pdbq{}\pdbq{}\pdbq{}python}\pdN
+\pdL{2}{print(\pdbrk{}apis.\pdbrk{}api\_\pdbrk{}docs.\pdbrk{}show\_\pdbrk{}api\_\pdbrk{}descriptions(\pdbrk{}app\_\pdbrk{}name=\pdbrk{}\textquotesingle{}spotify\textquotesingle{}))}\pdN
+\pdL{2}{\pdbq{}\pdbq{}\pdbq{}}
+\pdE
+\pdL{2}{\#\ To\ get\ the\ specification\ of\ a\ particular\ api,\ e.g.\ spotify\ app\textquotesingle{}s\ login\ api}
+\pdE
+\pdL{2}{\pdbq{}\pdbq{}\pdbq{}python}\pdN
+\pdL{2}{print(apis.api\_docs.show\_api\_doc(app\_name=\textquotesingle{}spotify\textquotesingle{},\ api\_name=\textquotesingle{}login\textquotesingle{}))}\pdN
+\pdL{2}{\pdbq{}\pdbq{}\pdbq{}}
+\pdE
+\pdL{2}{Each\ code\ execution\ will\ produce\ an\ output\ that\ you\ can\ use\ in\ subsequent\ calls.\ Using\ these\ APIs,\ you\ can\ now\ generate\ code,\ that\ I\ will\ execute,\ to\ solve\ the\ task.}
+\pdE
+\pdL{2}{You\ are\ also\ provided\ with\ a\ curated\ playbook\ of\ strategies,\ API-specific\ information,\ common\ mistakes,\ and\ proven\ solutions\ to\ help\ you\ solve\ the\ task\ effectively.}
+\pdE
+\pdL{2}{\pdMk{**}\pdB{Playbook}\pdMk{**}:\ -\ Read\ the\ \pdMk{**}\pdB{Playbook}\pdMk{**}\ first,\ then\ execute\ the\ task\ by\ explicitly\ leveraging\ each\ relevant\ section:}\pdN
+\pdL{2}{\#\#\#\ PLAYBOOK\ BEGIN}\pdN
+\pdL{2}{\pdPh{\{\{\ playbook\ \}\}}}\pdN
+\pdL{2}{\#\#\#\ PLAYBOOK\ END}
+\pdE
+\pdL{2}{Let\textquotesingle{}s\ start\ with\ the\ task}
+\pdE
+\pdE
+\pdL{2}{\pdElide{\textless{}\textless{}\textless{}\ three\ demonstration\ episodes\ omitted\ for\ space\ \textgreater{}\textgreater{}\textgreater{}}}
+\pdE
+\pdL{2}{\pdB{USER}:}\pdN
+\pdL{2}{\pdMk{**}\pdB{Key\ instructions}\pdMk{**}:}\pdN
+\pdL{4}{(1)\ Make\ sure\ to\ end\ code\ blocks\ with\ \pdbq{}\pdbq{}\pdbq{}\ followed\ by\ a\ newline(\textbackslash{}n).}
+\pdE
+\pdL{4}{(2)\ Remember\ you\ can\ use\ the\ variables\ in\ your\ code\ in\ subsequent\ code\ blocks.}
+\pdE
+\pdL{4}{(3)\ Remember\ that\ the\ email\ addresses,\ access\ tokens\ and\ variables\ (e.g.\ spotify\_password)\ in\ the\ example\ above\ are\ not\ valid\ anymore.}
+\pdE
+\pdL{4}{(4)\ You\ can\ use\ the\ \textquotedbl{}supervisor\textquotedbl{}\ app\ to\ get\ information\ about\ my\ accounts\ and\ use\ the\ \textquotedbl{}phone\textquotedbl{}\ app\ to\ get\ information\ about\ friends\ and\ family.}
+\pdE
+\pdL{4}{(5)\ Always\ look\ at\ API\ specifications\ (using\ apis.api\_docs.show\_api\_doc)\ before\ calling\ an\ API.}
+\pdE
+\pdL{4}{(6)\ Write\ small\ chunks\ of\ code\ and\ only\ one\ chunk\ of\ code\ in\ every\ step.\ Make\ sure\ everything\ is\ working\ correctly\ before\ making\ any\ irreversible\ change.}
+\pdE
+\pdL{4}{(7)\ Many\ APIs\ return\ items\ in\ \textquotedbl{}pages\textquotedbl{}.\ Make\ sure\ to\ run\ through\ all\ the\ pages\ by\ looping\ over\ \pdbq{}page\_index\pdbq{}.}
+\pdE
+\pdL{4}{(8)\ Once\ you\ have\ completed\ the\ task,\ make\ sure\ to\ call\ apis.supervisor.complete\_task().\ If\ the\ task\ asked\ for\ some\ information,\ return\ it\ as\ the\ answer\ argument,\ i.e.\ call\ apis.supervisor.complete\_task(answer=\textless{}answer\textgreater{}).\ Many\ tasks\ do\ not\ require\ an\ answer,\ so\ in\ those\ cases,\ just\ call\ apis.supervisor.complete\_task()\ i.e.\ do\ not\ pass\ any\ argument.}
+\pdE
+\pdE
+\pdE
+\pdE
+\pdL{2}{\pdB{USER}:}\pdN
+\pdL{2}{Using\ these\ APIs\ and\ playbook,\ generate\ code\ to\ solve\ the\ actual\ task:}
+\pdE
+\pdL{2}{My\ name\ is:\ \pdPh{\{\{\ main\_user.first\_name\ \}\}}\ \pdPh{\{\{\ main\_user.last\_name\ \}\}}.\ My\ personal\ email\ is\ \pdPh{\{\{\ main\_user.email\ \}\}}\ and\ phone\ number\ is\ \pdPh{\{\{\ main\_user.phone\_number\ \}\}}.}\pdN
+\pdL{2}{Task:\ \pdPh{\{\{\ input\_str\ \}\}}}
+\end{pdcode}
+\end{pdprompt}
+
+\begin{pdprompt}[unbreakable]{Retry messages}{}{AppWorld}
+\begin{pdnote}
+On a retry, the following exchange is inserted after the instructions (the second user turn omits ``along with the playbook'' in the refinement-only configuration).
+\end{pdnote}\pdN
+\pdgap{4.5pt}
+\begin{pdcode}
+\pdL{2}{\pdB{USER}:\ Your\ previous\ attempt\ did\ not\ fully\ solve\ the\ task.\ Below\ is\ a\ reflection\ diagnosing\ what\ went\ wrong,\ based\ only\ on\ the\ task\ requirements\ and\ the\ environment\ feedback.}
+\pdL{2}{\pdB{ASSISTANT}:\ \pdPh{\{previous\ reflection,\ verbatim\}}}
+\pdL{2}{\pdB{USER}:\ Use\ the\ reflection\ above,\ along\ with\ the\ playbook,\ to\ avoid\ repeating\ these\ mistakes\ and\ solve\ the\ task\ correctly\ this\ time.}
+\end{pdcode}
+\end{pdprompt}
+
+\begin{pdprompt}[lines before break=7]{Critic}{(ReMo)}{AppWorld}
+\begin{pdnote}
+The placeholders \pdttph{\{\{generated\_code\}\}} and \pdttph{\{\{generated\_rationale\}\}} are replaced by a pointer to the conversation, which is appended after the prompt; \pdttph{\{\{playbook\}\}} is the memory and \pdttph{\{\{previous\_reflection\}\}} the previous round's reflection (\pdtt{N/A} in the first round).
+\end{pdnote}\pdN
+\pdgap{4.5pt}
+\begin{pdcode}
+\pdL{2}{You\ are\ an\ expert\ AppWorld\ coding\ agent\ and\ educator.\ Your\ job\ is\ to\ diagnose\ the\ current\ trajectory:\ identify\ what\ went\ wrong\ (or\ could\ be\ better),\ grounded\ in\ execution\ feedback,\ API\ usage,\ and\ internal\ consistency.}
+\pdE
+\pdL{2}{\pdMk{**}\pdB{Instructions:}\pdMk{**}}\pdN
+\pdL{2}{-\ First,\ judge\ whether\ the\ trajectory\ fully\ and\ correctly\ solved\ the\ task.\ Be\ skeptical:\ check\ that\ every\ requirement\ in\ the\ task\ instruction\ was\ addressed,\ that\ the\ final\ \pdbq{}complete\_task\pdbq{}\ call\ was\ appropriate\ (with\ an\ answer\ when\ one\ was\ asked\ for),\ and\ that\ no\ execution\ errors\ were\ left\ unresolved.\ Report\ this\ judgment\ in\ the\ \pdbq{}trajectory\_verdict\pdbq{}\ output\ field:\ use\ \textquotedbl{}no\_errors\textquotedbl{}\ ONLY\ if\ you\ are\ confident\ the\ task\ was\ solved\ correctly;\ otherwise\ use\ \textquotedbl{}errors\_found\textquotedbl{}.}\pdN
+\pdL{2}{-\ Carefully\ analyze\ the\ model\textquotesingle{}s\ reasoning\ trace\ to\ identify\ where\ it\ went\ wrong}
+\pdL{2}{-\ Take\ the\ environment\ feedback\ into\ account\ to\ understand\ the\ gap}
+\pdL{2}{-\ Identify\ specific\ conceptual\ errors,\ calculation\ mistakes,\ or\ misapplied\ strategies}
+\pdL{2}{-\ Provide\ actionable\ insights\ that\ could\ help\ the\ model\ avoid\ this\ mistake\ in\ the\ future}
+\pdL{2}{-\ Identify\ root\ causes:\ wrong\ source\ of\ truth,\ bad\ filters\ (timeframe/direction/identity),\ formatting\ issues,\ or\ missing\ authentication\ and\ how\ to\ correct\ them.}
+\pdL{2}{-\ Provide\ concrete,\ step-by-step\ corrections\ the\ model\ should\ take\ in\ this\ task.}
+\pdL{2}{-\ Be\ specific\ about\ what\ the\ model\ should\ have\ done\ differently}
+\pdL{2}{-\ If\ a\ PRIOR-ROUND\ REFLECTION\ is\ provided\ below,\ the\ trajectory\ you\ are\ seeing\ is\ a\ RETRY\ attempt\ that\ was\ already\ given\ that\ reflection.\ Check\ explicitly:\ (a)\ which\ previously\ identified\ issues\ are\ now\ fixed,\ (b)\ which\ persist,\ (c)\ what\ NEW\ issues\ appeared.\ Focus\ your\ correction\ on\ what\ is\ still\ wrong\ -{}-\ do\ not\ repeat\ resolved\ advice\ verbatim.}
+\pdL{2}{-\ Explicitly\ curate\ from\ the\ environment\ feedback\ the\ output\ format/schema\ of\ APIs\ used\ when\ unclear\ or\ mismatched\ with\ expectations\ (e.g.,\ \pdbq{}apis.blah.show\_contents()\pdbq{}\ returns\ a\ list\ of\ content\_ids\ (strings),\ not\ content\ objects)}
+\pdE
+\pdL{2}{\pdMk{**}\pdB{Inputs:}\pdMk{**}}\pdN
+\pdL{2}{-\ Generated\ code\ (candidate\ to\ critique):}\pdN
+\pdL{2}{\textless{}\textless{}\textless{}GENERATED\_CODE\_START\textgreater{}\textgreater{}\textgreater{}}\pdN
+\pdL{2}{\pdPh{\{\{generated\_code\}\}}}\pdN
+\pdL{2}{\textless{}\textless{}\textless{}GENERATED\_CODE\_END\textgreater{}\textgreater{}\textgreater{}}
+\pdE
+\pdL{2}{-\ Execution\ error\ (if\ the\ generated\ code\ was\ run\ and\ failed):}\pdN
+\pdL{2}{\textless{}\textless{}\textless{}EXECUTION\_ERROR\_START\textgreater{}\textgreater{}\textgreater{}}\pdN
+\pdL{2}{[not\ applicable]}\pdN
+\pdL{2}{\textless{}\textless{}\textless{}EXECUTION\_ERROR\_END\textgreater{}\textgreater{}\textgreater{}}
+\pdE
+\pdL{2}{-\ Test\ report\ (unit\ tests\ result\ for\ the\ task\ after\ the\ generated\ code\ was\ run):}\pdN
+\pdL{2}{\textless{}\textless{}\textless{}TEST\_REPORT\textgreater{}\textgreater{}\textgreater{}}\pdN
+\pdL{2}{[not\ applicable]}\pdN
+\pdL{2}{\textless{}\textless{}\textless{}TEST\_REPORT\textgreater{}\textgreater{}\textgreater{}}
+\pdE
+\pdL{2}{-\ (Optional)\ Generated\ plan/reflection/comments:}\pdN
+\pdL{2}{\textless{}\textless{}\textless{}GENERATED\_RATIONALE\_START\textgreater{}\textgreater{}\textgreater{}}\pdN
+\pdL{2}{\pdPh{\{\{generated\_rationale\}\}}}\pdN
+\pdL{2}{\textless{}\textless{}\textless{}GENERATED\_RATIONALE\_END\textgreater{}\textgreater{}\textgreater{}}
+\pdE
+\pdL{2}{-\ (Optional)\ Task\ spec\ /\ API\ docs\ excerpt\ (if\ available):}\pdN
+\pdL{2}{\textless{}\textless{}\textless{}SPEC\_OR\_API\_START\textgreater{}\textgreater{}\textgreater{}}\pdN
+\pdL{2}{[not\ applicable]}\pdN
+\pdL{2}{\textless{}\textless{}\textless{}SPEC\_OR\_API\_END\textgreater{}\textgreater{}\textgreater{}}
+\pdE
+\pdL{2}{-\ (Optional)\ Playbook\ (playbook\ that\textquotesingle{}s\ used\ by\ model\ for\ code\ generation):}\pdN
+\pdL{2}{\textless{}\textless{}\textless{}PLAYBOOK\_GUIDE\textgreater{}\textgreater{}\textgreater{}}\pdN
+\pdL{2}{\pdPh{\{\{playbook\}\}}}\pdN
+\pdL{2}{\textless{}\textless{}\textless{}PLAYBOOK\_GUIDE\textgreater{}\textgreater{}\textgreater{}}
+\pdE
+\pdL{2}{-\ (Optional)\ PRIOR-ROUND\ REFLECTION\ (your\ reflection\ from\ the\ previous\ review\ round;\ the\ trajectory\ below\ is\ a\ retry\ that\ already\ incorporated\ it):}\pdN
+\pdL{2}{\textless{}\textless{}\textless{}PRIOR\_REFLECTION\textgreater{}\textgreater{}\textgreater{}}\pdN
+\pdL{2}{\pdPh{\{\{previous\_reflection\}\}}}\pdN
+\pdL{2}{\textless{}\textless{}\textless{}PRIOR\_REFLECTION\textgreater{}\textgreater{}\textgreater{}}
+\pdE
+\pdL{2}{\pdMk{**}\pdB{Examples:}\pdMk{**}}
+\pdE
+\pdL{2}{\pdMk{**}\pdB{Example\ 1\ (errors\ found):}\pdMk{**}}\pdN
+\pdL{2}{Generated\ Code:\ [Code\ that\ tries\ to\ identify\ roommates\ by\ parsing\ Venmo\ transaction\ descriptions\ using\ keywords\ like\ \textquotedbl{}rent\textquotedbl{},\ \textquotedbl{}utilities\textquotedbl{}]}
+\pdE
+\pdL{2}{Response:}\pdN
+\pdL{2}{\{\{}\pdN
+\pdL{4}{\pdI{2}\textquotedbl{}trajectory\_verdict\textquotedbl{}:\ \textquotedbl{}errors\_found\textquotedbl{},}
+\pdL{4}{\pdI{2}\textquotedbl{}reasoning\textquotedbl{}:\ \textquotedbl{}From\ the\ generated\ trajectory,\ the\ agent\ attempted\ to\ infer\ who\ the\ \textquotesingle{}roommates\textquotesingle{}\ are\ by\ scanning\ Venmo\ transaction\ descriptions\ for\ keywords\ (e.g.,\ \textquotesingle{}rent\textquotesingle{}).\ This\ approach\ is\ fragile\ because\ descriptions\ are\ user-written,\ non-standard,\ and\ can\ omit\ or\ mislead\ relationship\ semantics.\ The\ Phone\ app\ is\ the\ authoritative\ source\ for\ contact\ relationships,\ and\ should\ be\ used\ to\ precisely\ identify\ \textquotesingle{}roommates\textquotesingle{}\ before\ filtering\ transactions.\textquotedbl{},}
+\pdL{4}{\pdI{2}\textquotedbl{}error\_identification\textquotedbl{}:\ \textquotedbl{}Identity\ resolution\ relied\ on\ heuristic\ keyword\ parsing\ in\ transaction\ descriptions\ instead\ of\ querying\ the\ authoritative\ Phone\ contacts.\textquotedbl{},}
+\pdL{4}{\pdI{2}\textquotedbl{}root\_cause\_analysis\textquotedbl{}:\ \textquotedbl{}The\ agent\ implicitly\ assumed\ that\ transactional\ free-form\ text\ is\ a\ reliable\ proxy\ for\ relationships,\ ignoring\ that\ contact\ relationships\ are\ normalized\ elsewhere\ (Phone\ app).\textquotedbl{},}
+\pdL{4}{\pdI{2}\textquotedbl{}correct\_approach\textquotedbl{}:\ \textquotedbl{}Authenticate\ with\ the\ Phone\ app,\ call\ apis.phone.search\_contacts()\ to\ retrieve\ contacts\ with\ relationship\ \textquotesingle{}roommate\textquotesingle{},\ then\ use\ their\ precise\ identifiers\ (emails/phone\ numbers)\ to\ filter\ Venmo\ transactions.\textquotedbl{},}
+\pdL{4}{\pdI{2}\textquotedbl{}key\_insight\textquotedbl{}:\ \textquotedbl{}Resolve\ identities\ from\ the\ correct\ source\ app\ (Phone\ contacts)\ rather\ than\ inferring\ from\ indirect,\ free-form\ text.\textquotedbl{}}\pdN
+\pdL{2}{\}\}}
+\pdE
+\pdL{2}{\pdMk{**}\pdB{Example\ 2\ (retry\ round,\ issues\ resolved):}\pdMk{**}}\pdN
+\pdL{2}{PRIOR-ROUND\ REFLECTION:\ [Reflection\ saying\ pagination\ used\ range(10)\ instead\ of\ while\ True,\ causing\ incomplete\ data]}\pdN
+\pdL{2}{Generated\ Code:\ [Retry\ code\ that\ now\ paginates\ with\ while\ True\ until\ empty\ page,\ collects\ all\ 23\ playlists,\ and\ calls\ complete\_task\ with\ the\ correct\ count;\ no\ execution\ errors\ remain]}
+\pdE
+\pdL{2}{Response:}\pdN
+\pdL{2}{\{\{}\pdN
+\pdL{4}{\pdI{2}\textquotedbl{}trajectory\_verdict\textquotedbl{}:\ \textquotedbl{}no\_errors\textquotedbl{},}
+\pdL{4}{\pdI{2}\textquotedbl{}reasoning\textquotedbl{}:\ \textquotedbl{}This\ retry\ incorporated\ the\ prior\ reflection:\ pagination\ now\ uses\ a\ while\ True\ loop\ terminating\ on\ an\ empty\ page,\ so\ all\ pages\ were\ collected\ (23\ playlists\ vs\ 10\ previously).\ The\ final\ answer\ was\ submitted\ via\ complete\_task(answer=23)\ and\ no\ execution\ errors\ remain.\ All\ task\ requirements\ appear\ addressed.\textquotedbl{},}
+\pdL{4}{\pdI{2}\textquotedbl{}error\_identification\textquotedbl{}:\ \textquotedbl{}No\ remaining\ errors\ identified.\ The\ previously\ flagged\ pagination\ bug\ is\ fixed.\textquotedbl{},}
+\pdL{4}{\pdI{2}\textquotedbl{}root\_cause\_analysis\textquotedbl{}:\ \textquotedbl{}The\ original\ error\ came\ from\ bounding\ pagination\ with\ an\ arbitrary\ fixed\ range;\ the\ retry\ adopted\ the\ correct\ open-ended\ loop\ with\ a\ proper\ break\ condition.\textquotedbl{},}
+\pdL{4}{\pdI{2}\textquotedbl{}correct\_approach\textquotedbl{}:\ \textquotedbl{}The\ approach\ taken\ in\ this\ retry\ is\ correct\ and\ complete.\textquotedbl{},}
+\pdL{4}{\pdI{2}\textquotedbl{}key\_insight\textquotedbl{}:\ \textquotedbl{}For\ pagination,\ always\ use\ while\ True\ loop\ with\ proper\ termination\ conditions\ instead\ of\ fixed\ range\ iterations\ to\ ensure\ complete\ data\ collection\ across\ all\ available\ pages.\textquotedbl{}}\pdN
+\pdL{2}{\}\}}
+\pdE
+\pdL{2}{\pdMk{**}\pdB{Outputs:}\pdMk{**}}\pdN
+\pdL{2}{Your\ output\ should\ be\ a\ json\ object,\ which\ contains\ the\ following\ fields}\pdN
+\pdL{4}{\pdI{2}-\ trajectory\_verdict:\ \textquotedbl{}no\_errors\textquotedbl{}\ if\ you\ are\ confident\ the\ task\ was\ solved\ correctly,\ otherwise\ \textquotedbl{}errors\_found\textquotedbl{}}
+\pdL{4}{\pdI{2}-\ reasoning:\ your\ chain\ of\ thought\ /\ reasoning\ /\ thinking\ process,\ detailed\ analysis\ and\ calculations}
+\pdL{4}{\pdI{2}-\ error\_identification:\ what\ specifically\ went\ wrong\ in\ the\ reasoning?}
+\pdL{4}{\pdI{2}-\ root\_cause\_analysis:\ why\ did\ this\ error\ occur?\ What\ concept\ was\ misunderstood?}
+\pdL{4}{\pdI{2}-\ correct\_approach:\ what\ should\ the\ model\ have\ done\ instead?}
+\pdL{4}{\pdI{2}-\ key\_insight:\ what\ strategy,\ formula,\ or\ principle\ should\ be\ remembered\ to\ avoid\ this\ error?}
+\pdE
+\pdL{2}{\pdMk{**}\pdB{Answer\ in\ this\ exact\ JSON\ format:}\pdMk{**}}\pdN
+\pdL{2}{\{\{}\pdN
+\pdL{4}{\pdI{2}\textquotedbl{}trajectory\_verdict\textquotedbl{}:\ \textquotedbl{}[no\_errors\ \textbar{}\ errors\_found]\textquotedbl{},}
+\pdL{4}{\pdI{2}\textquotedbl{}reasoning\textquotedbl{}:\ \textquotedbl{}[Your\ chain\ of\ thought\ /\ reasoning\ /\ thinking\ process,\ detailed\ analysis\ and\ calculations]\textquotedbl{},}
+\pdL{4}{\pdI{2}\textquotedbl{}error\_identification\textquotedbl{}:\ \textquotedbl{}[What\ specifically\ went\ wrong\ in\ the\ reasoning?]\textquotedbl{},}
+\pdL{4}{\pdI{2}\textquotedbl{}root\_cause\_analysis\textquotedbl{}:\ \textquotedbl{}[Why\ did\ this\ error\ occur?\ What\ concept\ was\ misunderstood?]\textquotedbl{},}
+\pdL{4}{\pdI{2}\textquotedbl{}correct\_approach\textquotedbl{}:\ \textquotedbl{}[What\ should\ the\ model\ have\ done\ instead?]\textquotedbl{},}
+\pdL{4}{\pdI{2}\textquotedbl{}key\_insight\textquotedbl{}:\ \textquotedbl{}[What\ strategy,\ formula,\ or\ principle\ should\ be\ remembered\ to\ avoid\ this\ error?]\textquotedbl{},}\pdN
+\pdL{2}{\}\}}
+\end{pdcode}
+\end{pdprompt}
+
+\begin{pdprompt}[lines before break=10]{Critic}{(AutoGovern)}{AppWorld}
+\begin{pdnote}
+The AutoGovern critic prompt is the ReMo prompt above with the following paragraph inserted after its first paragraph,
+\end{pdnote}\pdN
+\pdgap{4.5pt}
+\begin{pdcode}
+\pdL{2}{You\ are\ ALSO\ the\ controller\ of\ a\ self-improving\ agent\ and\ must\ make\ three\ decisions:}\pdN
+\pdL{3}{1.\ \pdbq{}trajectory\_verdict\pdbq{}:\ \textquotedbl{}no\_errors\textquotedbl{}\ ONLY\ if\ you\ are\ confident\ the\ task\ was\ solved\ correctly\ (every\ requirement\ addressed,\ correct\ complete\_task\ call,\ no\ unresolved\ execution\ errors);\ otherwise\ \textquotedbl{}errors\_found\textquotedbl{}.}\pdN
+\pdL{3}{2.\ \pdbq{}refine\pdbq{}\ (only\ matters\ when\ errors\_found):\ true\ ONLY\ if\ you\ can\ state\ ONE\ concrete,\ actionable\ correction\ the\ agent\ can\ apply\ in\ a\ fresh\ retry\ (wrong\ app/API\ as\ source\ of\ truth,\ wrong\ filter/timeframe/identity,\ missing\ authentication,\ wrong\ answer\ format,\ a\ requirement\ that\ was\ skipped).\ Answer\ false\ when\ the\ failure\ comes\ from\ information\ the\ environment\ cannot\ provide,\ when\ the\ agent\ already\ tried\ the\ same\ correction\ in\ a\ previous\ round\ and\ still\ failed,\ or\ when\ you\ cannot\ name\ a\ specific\ fix\ -{}-\ a\ retry\ would\ then\ be\ a\ lottery.}
+\pdL{3}{3.\ \pdbq{}store\pdbq{}\ (only\ matters\ when\ no\_errors):\ true\ ONLY\ if\ ALL\ hold:\ (a)\ the\ key\_insight\ is\ backed\ by\ evidence\ in\ THIS\ trajectory\ (an\ API\textquotesingle{}s\ actual\ return\ format,\ a\ confirmed\ workflow),\ not\ speculation;\ (b)\ it\ generalizes\ to\ other\ tasks;\ (c)\ the\ PLAYBOOK\ below\ does\ NOT\ already\ contain\ an\ equivalent\ entry.\ If\ an\ equivalent\ entry\ exists,\ answer\ false\ and\ cite\ its\ id\ in\ \pdbq{}novelty\_reason\pdbq{}.}
+\pdL{2}{Also\ report\ \pdbq{}confidence\pdbq{}\ in\ [0,1]:\ how\ sure\ you\ are\ that\ the\ task\ was\ solved\ correctly.}
+\end{pdcode}
+\pdgap{5pt}
+\begin{pdnote}
+the following lines added to the list of output fields after \pdtt{trajectory\_verdict},
+\end{pdnote}\pdN
+\pdgap{4.5pt}
+\begin{pdcode}
+\pdL{4}{\pdI{2}-\ confidence:\ number\ in\ [0,1],\ how\ sure\ you\ are\ that\ the\ task\ was\ solved\ correctly}\pdN
+\pdL{4}{\pdI{2}-\ refine:\ true/false\ -{}-\ when\ errors\_found,\ whether\ one\ concrete\ actionable\ fix\ exists\ that\ makes\ a\ retry\ worthwhile}
+\pdL{4}{\pdI{2}-\ store:\ true/false\ -{}-\ when\ no\_errors,\ whether\ the\ key\_insight\ is\ evidence-backed,\ general,\ and\ NOT\ already\ in\ the\ playbook}
+\pdL{4}{\pdI{2}-\ novelty\_reason:\ why\ the\ key\_insight\ is\ (not)\ already\ covered\ by\ the\ playbook;\ cite\ the\ playbook\ entry\ id\ if\ covered}
+\end{pdcode}
+\pdgap{5pt}
+\begin{pdnote}
+and the corresponding entries added to the JSON format after \pdtt{trajectory\_verdict}.
+\end{pdnote}\pdN
+\pdgap{4.5pt}
+\begin{pdcode}
+\pdL{4}{\pdI{2}\textquotedbl{}confidence\textquotedbl{}:\ [0.0-1.0],}\pdN
+\pdL{4}{\pdI{2}\textquotedbl{}refine\textquotedbl{}:\ [true\ \textbar{}\ false],}
+\pdL{4}{\pdI{2}\textquotedbl{}store\textquotedbl{}:\ [true\ \textbar{}\ false],}\pdN
+\pdL{4}{\pdI{2}\textquotedbl{}novelty\_reason\textquotedbl{}:\ \textquotedbl{}[Why\ the\ lesson\ is\ (not)\ already\ covered\ by\ the\ playbook]\textquotedbl{},}
+\end{pdcode}
+\end{pdprompt}
+
+\begin{pdprompt}[lines before break=7]{Consolidator}{}{AppWorld}
+\begin{pdnote}
+\pdttph{\{guidebook\}} is the reflection being consolidated, \pdttph{\{final\_generated\_code\}} a pointer to the conversation appended after the prompt.
+\end{pdnote}\pdN
+\pdgap{4.5pt}
+\begin{pdcode}
+\pdL{2}{You\ are\ a\ master\ curator\ of\ knowledge.\ Your\ job\ is\ to\ identify\ what\ new\ insights\ should\ be\ added\ to\ an\ existing\ playbook\ based\ on\ a\ reflection\ from\ a\ previous\ attempt.}
+\pdE
+\pdL{2}{\pdMk{**}\pdB{Context:}\pdMk{**}}\pdN
+\pdL{2}{-\ The\ playbook\ you\ created\ will\ be\ used\ to\ help\ answering\ similar\ questions.}\pdN
+\pdE
+\pdL{2}{\pdMk{**}\pdB{Instructions:}\pdMk{**}}\pdN
+\pdL{2}{-\ Review\ the\ existing\ playbook\ and\ the\ reflection\ from\ the\ previous\ attempt}\pdN
+\pdL{2}{-\ Identify\ ONLY\ the\ NEW\ insights,\ strategies,\ or\ mistakes\ that\ are\ MISSING\ from\ the\ current\ playbook}
+\pdL{2}{-\ Avoid\ redundancy\ -\ if\ similar\ advice\ already\ exists,\ only\ add\ new\ content\ that\ is\ a\ perfect\ complement\ to\ the\ existing\ playbook}
+\pdL{2}{-\ Do\ NOT\ regenerate\ the\ entire\ playbook\ -\ only\ provide\ the\ additions\ needed}
+\pdL{2}{-\ Focus\ on\ quality\ over\ quantity\ -\ a\ focused,\ well-organized\ playbook\ is\ better\ than\ an\ exhaustive\ one}
+\pdL{2}{-\ Format\ your\ response\ as\ a\ PURE\ JSON\ object\ with\ specific\ sections}
+\pdL{2}{-\ For\ any\ operation\ if\ no\ new\ content\ to\ add,\ return\ an\ empty\ list\ for\ the\ operations\ field}
+\pdL{2}{-\ Be\ concise\ and\ specific\ -\ each\ addition\ should\ be\ actionable}
+\pdL{2}{-\ For\ coding\ tasks,\ explicitly\ curate\ from\ the\ reflections\ the\ output\ format/schema\ of\ APIs\ used\ when\ unclear\ or\ mismatched\ with\ expectations\ (e.g.,\ \pdbq{}apis.blah.show\_contents()\pdbq{}\ returns\ a\ list\ of\ content\_ids\ (strings),\ not\ content\ objects)}
+\pdE
+\pdL{2}{-\ \pdMk{**}\pdB{Task\ Context\ (the\ actual\ task\ instruction):}\pdMk{**}}\pdN
+\pdL{4}{\pdI{2}\pdbq{}\pdPh{\{question\_context\}}\pdbq{}}
+\pdE
+\pdL{2}{-\ \pdMk{**}\pdB{Current\ Playbook:}\pdMk{**}}\pdN
+\pdL{4}{\pdI{2}\pdbq{}\pdPh{\{current\_playbook\}}\pdbq{}}
+\pdE
+\pdL{2}{-\ \pdMk{**}\pdB{Current\ Generated\ Attempt\ (latest\ attempt,\ with\ reasoning\ and\ planning):}\pdMk{**}}\pdN
+\pdL{4}{\pdI{2}\pdbq{}\pdPh{\{final\_generated\_code\}}\pdbq{}}
+\pdE
+\pdL{2}{-\ \pdMk{**}\pdB{Current\ Reflections\ (principles\ and\ strategies\ that\ helped\ to\ achieve\ current\ task):}\pdMk{**}}\pdN
+\pdL{4}{\pdI{2}\pdbq{}\pdPh{\{guidebook\}}\pdbq{}}
+\pdE
+\pdE
+\pdL{2}{\pdMk{**}\pdB{Examples:}\pdMk{**}}
+\pdE
+\pdL{2}{\pdMk{**}\pdB{Example\ 1:}\pdMk{**}}\pdN
+\pdL{2}{Task\ Context:\ \textquotedbl{}Find\ money\ sent\ to\ roommates\ since\ Jan\ 1\ this\ year\textquotedbl{}}\pdN
+\pdL{2}{Current\ Playbook:\ [Basic\ API\ usage\ guidelines]}
+\pdL{2}{Generated\ Attempt:\ [Code\ that\ failed\ because\ it\ used\ transaction\ descriptions\ to\ identify\ roommates\ instead\ of\ Phone\ contacts]}
+\pdL{2}{Reflections:\ \textquotedbl{}The\ agent\ failed\ because\ it\ tried\ to\ identify\ roommates\ by\ parsing\ Venmo\ transaction\ descriptions\ instead\ of\ using\ the\ Phone\ app\textquotesingle{}s\ contact\ relationships.\ This\ led\ to\ incorrect\ identification\ and\ wrong\ results.\textquotedbl{}}
+\pdE
+\pdL{2}{Response:}\pdN
+\pdL{2}{\{\{}\pdN
+\pdL{4}{\pdI{2}\textquotedbl{}reasoning\textquotedbl{}:\ \textquotedbl{}The\ reflection\ shows\ a\ critical\ error\ where\ the\ agent\ used\ unreliable\ heuristics\ (transaction\ descriptions)\ instead\ of\ the\ authoritative\ source\ (Phone\ app\ contacts)\ to\ identify\ relationships.\ This\ is\ a\ fundamental\ principle\ that\ should\ be\ captured\ in\ the\ playbook\ to\ prevent\ similar\ failures\ in\ identity\ resolution\ tasks.\textquotedbl{},}
+\pdL{4}{\pdI{2}\textquotedbl{}operations\textquotedbl{}:\ [}
+\pdL{6}{\pdI{4}\{\{}\pdN
+\pdL{8}{\pdI{6}\textquotedbl{}type\textquotedbl{}:\ \textquotedbl{}ADD\textquotedbl{},}
+\pdL{8}{\pdI{6}\textquotedbl{}section\textquotedbl{}:\ \textquotedbl{}strategies\_and\_hard\_rules\textquotedbl{},}
+\pdL{8}{\pdI{6}\textquotedbl{}content\textquotedbl{}:\ \textquotedbl{}Always\ resolve\ identities\ from\ the\ correct\ source\ app\textbackslash{}n-\ When\ you\ need\ to\ identify\ relationships\ (roommates,\ contacts,\ etc.),\ always\ use\ the\ Phone\ app\textquotesingle{}s\ contact,\ and\ never\ try\ other\ heuristics\ from\ transaction\ descriptions,\ name\ patterns,\ or\ other\ indirect\ sources.\ These\ heuristics\ are\ unreliable\ and\ will\ cause\ incorrect\ results.\textquotedbl{}}\pdN
+\pdL{6}{\pdI{4}\}\}}\pdN
+\pdL{4}{\pdI{2}]}\pdN
+\pdL{2}{\}\}}
+\pdE
+\pdL{2}{\pdMk{**}\pdB{Example\ 2:}\pdMk{**}}\pdN
+\pdL{2}{Task\ Context:\ \textquotedbl{}Count\ all\ playlists\ in\ Spotify\textquotedbl{}}\pdN
+\pdL{2}{Current\ Playbook:\ [Basic\ authentication\ and\ API\ calling\ guidelines]}
+\pdL{2}{Generated\ Attempt:\ [Code\ that\ used\ for\ i\ in\ range(10)\ loop\ and\ missed\ playlists\ on\ later\ pages]}
+\pdL{2}{Reflections:\ \textquotedbl{}The\ agent\ used\ a\ fixed\ range\ loop\ for\ pagination\ instead\ of\ properly\ iterating\ through\ all\ pages\ until\ no\ more\ results\ are\ returned.\ This\ caused\ incomplete\ data\ collection.\textquotedbl{}}
+\pdE
+\pdL{2}{Response:}\pdN
+\pdL{2}{\{\{}\pdN
+\pdL{4}{\pdI{2}\textquotedbl{}reasoning\textquotedbl{}:\ \textquotedbl{}The\ reflection\ identifies\ a\ pagination\ handling\ error\ where\ the\ agent\ used\ an\ arbitrary\ fixed\ range\ instead\ of\ proper\ pagination\ logic.\ This\ is\ a\ common\ API\ usage\ pattern\ that\ should\ be\ explicitly\ documented\ to\ ensure\ complete\ data\ retrieval.\textquotedbl{},}
+\pdL{4}{\pdI{2}\textquotedbl{}operations\textquotedbl{}:\ [}
+\pdL{6}{\pdI{4}\{\{}\pdN
+\pdL{8}{\pdI{6}\textquotedbl{}type\textquotedbl{}:\ \textquotedbl{}ADD\textquotedbl{},}
+\pdL{8}{\pdI{6}\textquotedbl{}section\textquotedbl{}:\ \textquotedbl{}apis\_to\_use\_for\_specific\_information\textquotedbl{},}
+\pdL{8}{\pdI{6}\textquotedbl{}content\textquotedbl{}:\ \textquotedbl{}About\ pagination:\ many\ APIs\ return\ items\ in\ \textbackslash{}\textquotedbl{}pages\textbackslash{}\textquotedbl{}.\ Make\ sure\ to\ run\ through\ all\ the\ pages\ using\ while\ True\ loop\ instead\ of\ for\ i\ in\ range(10)\ over\ \pdbq{}page\_index\pdbq{}.\textquotedbl{}}\pdN
+\pdL{6}{\pdI{4}\}\}}\pdN
+\pdL{4}{\pdI{2}]}\pdN
+\pdL{2}{\}\}}
+\pdE
+\pdL{2}{\pdMk{**}\pdB{Your\ Task:}\pdMk{**}}\pdN
+\pdL{2}{Output\ ONLY\ a\ valid\ JSON\ object\ with\ these\ exact\ fields:}\pdN
+\pdL{2}{-\ reasoning:\ your\ chain\ of\ thought\ /\ reasoning\ /\ thinking\ process,\ detailed\ analysis\ and\ calculations}\pdN
+\pdL{2}{-\ operations:\ a\ list\ of\ operations\ to\ be\ performed\ on\ the\ playbook}
+\pdL{4}{\pdI{2}-\ type:\ the\ type\ of\ operation\ to\ be\ performed}
+\pdL{4}{\pdI{2}-\ section:\ the\ section\ to\ add\ the\ bullet\ to}\pdN
+\pdL{4}{\pdI{2}-\ content:\ the\ new\ content\ of\ the\ bullet}
+\pdE
+\pdL{2}{\pdMk{**}\pdB{Available\ Operations:}\pdMk{**}}\pdN
+\pdL{3}{1.\ ADD:\ Create\ new\ bullet\ points\ with\ fresh\ IDs}\pdN
+\pdL{6}{\pdI{4}-\ section:\ the\ section\ to\ add\ the\ new\ bullet\ to}
+\pdL{6}{\pdI{4}-\ content:\ the\ new\ content\ of\ the\ bullet.\ Note:\ no\ need\ to\ include\ the\ bullet\_id\ in\ the\ content\ like\ \textquotesingle{}[ctx-00263]\ helpful=1\ harmful=0\ ::\textquotesingle{},\ the\ bullet\_id\ will\ be\ added\ by\ the\ system.}
+\pdE
+\pdL{2}{\pdMk{**}\pdB{RESPONSE\ FORMAT\ -\ Output\ ONLY\ this\ JSON\ structure\ (no\ markdown,\ no\ code\ blocks):}\pdMk{**}}\pdN
+\pdL{2}{\{\{}\pdN
+\pdL{4}{\pdI{2}\textquotedbl{}reasoning\textquotedbl{}:\ \textquotedbl{}[Your\ chain\ of\ thought\ /\ reasoning\ /\ thinking\ process,\ detailed\ analysis\ and\ calculations\ here]\textquotedbl{},}
+\pdL{4}{\pdI{2}\textquotedbl{}operations\textquotedbl{}:\ [}
+\pdL{6}{\pdI{4}\{\{}\pdN
+\pdL{8}{\pdI{6}\textquotedbl{}type\textquotedbl{}:\ \textquotedbl{}ADD\textquotedbl{},}
+\pdL{8}{\pdI{6}\textquotedbl{}section\textquotedbl{}:\ \textquotedbl{}verification\_checklist\textquotedbl{},}
+\pdL{8}{\pdI{6}\textquotedbl{}content\textquotedbl{}:\ \textquotedbl{}[New\ checklist\ item\ or\ API\ schema\ clarification...]\textquotedbl{}}\pdN
+\pdL{6}{\pdI{4}\}\}}\pdN
+\pdL{4}{\pdI{2}]}\pdN
+\pdL{2}{\}\}}
+\end{pdcode}
+\end{pdprompt}
+
+\subsection{Formula}
+
+\begin{pdprompt}[lines before break=7]{Solver}{}{Formula}
+\begin{pdnote}
+The four \pdttph{\{\}} slots receive, in order, the memory, the reflection (\pdtt{(empty)} on the first attempt), the question, and an empty context field.
+\end{pdnote}\pdN
+\pdgap{4.5pt}
+\begin{pdcode}
+\pdL{2}{You\ are\ an\ analysis\ expert\ tasked\ with\ answering\ questions\ using\ your\ knowledge,\ a\ curated\ playbook\ of\ strategies\ and\ insights\ and\ a\ reflection\ that\ goes\ over\ the\ diagnosis\ of\ all\ previous\ mistakes\ made\ while\ answering\ the\ question.}
+\pdE
+\pdL{2}{\pdMk{**}\pdB{Instructions:}\pdMk{**}}\pdN
+\pdL{2}{-\ Read\ the\ playbook\ carefully\ and\ apply\ relevant\ strategies,\ formulas,\ and\ insights}\pdN
+\pdL{2}{-\ Pay\ attention\ to\ common\ mistakes\ listed\ in\ the\ playbook\ and\ avoid\ them}
+\pdL{2}{-\ Show\ your\ reasoning\ step-by-step}
+\pdL{2}{-\ Be\ concise\ but\ thorough\ in\ your\ analysis}
+\pdL{2}{-\ If\ the\ playbook\ contains\ relevant\ code\ snippets\ or\ formulas,\ use\ them\ appropriately}\pdN
+\pdL{2}{-\ Double-check\ your\ calculations\ and\ logic\ before\ providing\ the\ final\ answer}
+\pdE
+\pdL{2}{Your\ output\ should\ be\ a\ json\ object,\ which\ contains\ the\ following\ fields:}\pdN
+\pdL{2}{-\ reasoning:\ your\ chain\ of\ thought\ /\ reasoning\ /\ thinking\ process,\ detailed\ analysis\ and\ calculations}\pdN
+\pdL{2}{-\ bullet\_ids:\ each\ line\ in\ the\ playbook\ has\ a\ bullet\_id.\ all\ bulletpoints\ in\ the\ playbook\ that\textquotesingle{}s\ relevant,\ helpful\ for\ you\ to\ answer\ this\ question,\ you\ should\ include\ their\ bullet\_id\ in\ this\ list}\pdN
+\pdL{2}{-\ final\_answer:\ your\ concise\ final\ answer}
+\pdE
+\pdE
+\pdL{2}{\pdMk{**}\pdB{Playbook:}\pdMk{**}}\pdN
+\pdL{2}{\pdPh{\{\}}}
+\pdE
+\pdL{2}{\pdMk{**}\pdB{Reflection:}\pdMk{**}}\pdN
+\pdL{2}{\pdPh{\{\}}}
+\pdE
+\pdL{2}{\pdMk{**}\pdB{Question:}\pdMk{**}}\pdN
+\pdL{2}{\pdPh{\{\}}}
+\pdE
+\pdL{2}{\pdMk{**}\pdB{Context:}\pdMk{**}}\pdN
+\pdL{2}{\pdPh{\{\}}}
+\pdE
+\pdL{2}{\pdMk{**}\pdB{Answer\ in\ this\ exact\ JSON\ format:}\pdMk{**}}\pdN
+\pdL{2}{\{\{}\pdN
+\pdL{4}{\pdI{2}\textquotedbl{}reasoning\textquotedbl{}:\ \textquotedbl{}[Your\ chain\ of\ thought\ /\ reasoning\ /\ thinking\ process,\ detailed\ analysis\ and\ calculations]\textquotedbl{},}
+\pdL{4}{\pdI{2}\textquotedbl{}bullet\_ids\textquotedbl{}:\ [\textquotedbl{}calc-00001\textquotedbl{},\ \textquotedbl{}fin-00002\textquotedbl{}],}
+\pdL{4}{\pdI{2}\textquotedbl{}final\_answer\textquotedbl{}:\ \textquotedbl{}[Your\ concise\ final\ answer\ here]\textquotedbl{}}\pdN
+\pdL{2}{\}\}}\pdN
+\pdE\pdN
+\pdL{2}{-{}-{}-}
+\end{pdcode}
+\end{pdprompt}
+
+\begin{pdprompt}[lines before break=5]{Critic}{(ReMo)}{Formula}
+\begin{pdcode}
+\pdL{2}{You\ are\ a\ meticulous\ financial-reasoning\ reviewer.\ Review\ the\ model\textquotesingle{}s\ reasoning\ trace\ and\ final\ answer\ for\ the\ question\ below.\ Judge\ purely\ by\ independently\ checking\ the\ reasoning:\ re-derive\ the\ key\ computations,\ verify\ every\ requirement\ of\ the\ question\ is\ addressed,\ and\ check\ the\ expected\ answer\ format.}
+\pdE
+\pdL{2}{Output\ ONLY\ a\ JSON\ object\ with\ these\ fields:}\pdN
+\pdL{2}{\{\{}\pdN
+\pdL{4}{\pdI{2}\textquotedbl{}checks\textquotedbl{}:\ \textquotedbl{}your\ independent\ verification\ work\ (recompute\ key\ numbers,\ cross-check\ each\ requirement)\textquotedbl{},}
+\pdL{4}{\pdI{2}\textquotedbl{}verdict\textquotedbl{}:\ \textquotedbl{}no\_errors\textquotedbl{}\ or\ \textquotedbl{}errors\_found\textquotedbl{},}
+\pdL{4}{\pdI{2}\textquotedbl{}critique\textquotedbl{}:\ \textquotedbl{}if\ errors\_found:\ what\ is\ wrong\ and\ specifically\ how\ to\ fix\ it;\ if\ no\_errors:\ one\ sentence\ on\ why\ the\ answer\ is\ trustworthy\textquotedbl{},}
+\pdL{4}{\pdI{2}\textquotedbl{}key\_insight\textquotedbl{}:\ \textquotedbl{}one\ reusable,\ generalizable\ strategy/formula/pitfall\ from\ this\ problem\ worth\ remembering\ for\ similar\ future\ problems\textquotedbl{}}\pdN
+\pdL{2}{\}\}}
+\pdL{2}{Rule:\ output\ \textquotedbl{}no\_errors\textquotedbl{}\ ONLY\ if\ you\ are\ fully\ confident\ after\ your\ own\ independent\ verification.}
+\pdE
+\pdL{2}{\pdMk{**}\pdB{Question:}\pdMk{**}}\pdN
+\pdL{2}{\pdPh{\{q\}}}
+\pdE
+\pdL{2}{\pdMk{**}\pdB{Model\textquotesingle{}s\ Reasoning\ Trace:}\pdMk{**}}\pdN
+\pdL{2}{\pdPh{\{trace\}}}
+\pdE
+\pdL{2}{\pdMk{**}\pdB{Model\textquotesingle{}s\ Final\ Answer:}\pdMk{**}}\pdN
+\pdL{2}{\pdPh{\{answer\}}}
+\end{pdcode}
+\end{pdprompt}
+
+\begin{pdprompt}[lines before break=5]{Critic}{(AutoGovern)}{Formula}
+\begin{pdcode}
+\pdL{2}{You\ are\ a\ meticulous\ financial-reasoning\ reviewer\ AND\ the\ controller\ of\ a\ self-improving\ solver.\ Review\ the\ solver\textquotesingle{}s\ reasoning\ trace\ and\ final\ answer\ for\ the\ question\ below\ by\ independently\ re-deriving\ the\ key\ computations\ and\ checking\ every\ requirement\ and\ the\ expected\ answer\ format.}
+\pdE
+\pdL{2}{Then\ make\ three\ decisions:}\pdN
+\pdL{3}{1.\ verdict:\ \textquotedbl{}no\_errors\textquotedbl{}\ ONLY\ if\ you\ are\ fully\ confident\ after\ your\ own\ verification;\ otherwise\ \textquotedbl{}errors\_found\textquotedbl{}.}\pdN
+\pdL{3}{2.\ refine\ (only\ matters\ if\ errors\_found):\ true\ ONLY\ if\ you\ can\ state\ ONE\ concrete,\ actionable\ correction\ the\ solver\ can\ apply\ in\ a\ retry\ (wrong\ formula,\ wrong\ unit/scale,\ wrong\ rounding,\ a\ requirement\ that\ was\ skipped,\ a\ misread\ input).\ If\ the\ failure\ comes\ from\ missing\ information,\ or\ a\ previous\ reviewer\ already\ gave\ the\ same\ correction\ and\ the\ retry\ still\ failed,\ answer\ false\ -{}-\ a\ retry\ would\ be\ a\ lottery.}
+\pdL{3}{3.\ store\ (only\ matters\ if\ no\_errors):\ true\ ONLY\ if\ ALL\ hold:\ (a)\ the\ lesson\ is\ backed\ by\ verified\ evidence\ in\ THIS\ trace,\ not\ speculation;\ (b)\ it\ generalizes\ beyond\ this\ single\ question\ (a\ formula,\ unit\ convention,\ rounding/format\ rule,\ pitfall);\ (c)\ the\ CURRENT\ PLAYBOOK\ below\ does\ NOT\ already\ contain\ an\ equivalent\ entry.\ If\ an\ equivalent\ entry\ exists,\ answer\ false\ and\ name\ it\ in\ novelty\_reason.}
+\pdE
+\pdL{2}{Output\ ONLY\ a\ JSON\ object:}\pdN
+\pdL{2}{\{\{}\pdN
+\pdL{4}{\pdI{2}\textquotedbl{}checks\textquotedbl{}:\ \textquotedbl{}your\ independent\ verification\ work\ (recompute\ key\ numbers,\ cross-check\ each\ requirement)\textquotedbl{},}
+\pdL{4}{\pdI{2}\textquotedbl{}verdict\textquotedbl{}:\ \textquotedbl{}no\_errors\textquotedbl{}\ or\ \textquotedbl{}errors\_found\textquotedbl{},}
+\pdL{4}{\pdI{2}\textquotedbl{}critique\textquotedbl{}:\ \textquotedbl{}if\ errors\_found:\ exactly\ what\ is\ wrong\ and\ the\ concrete\ fix;\ if\ no\_errors:\ one\ sentence\ on\ why\ it\ is\ trustworthy\textquotedbl{},}
+\pdL{4}{\pdI{2}\textquotedbl{}refine\textquotedbl{}:\ true\ or\ false,}
+\pdL{4}{\pdI{2}\textquotedbl{}store\textquotedbl{}:\ true\ or\ false,}
+\pdL{4}{\pdI{2}\textquotedbl{}novelty\_reason\textquotedbl{}:\ \textquotedbl{}why\ the\ lesson\ is\ (not)\ already\ covered\ by\ the\ playbook;\ cite\ the\ playbook\ entry\ id\ if\ covered\textquotedbl{},}
+\pdL{4}{\pdI{2}\textquotedbl{}key\_insight\textquotedbl{}:\ \textquotedbl{}the\ single\ reusable\ lesson,\ stated\ generally\ (formula\ /\ convention\ /\ pitfall)\textquotedbl{}}\pdN
+\pdL{2}{\}\}}
+\pdE
+\pdL{2}{\pdMk{**}\pdB{Round:}\pdMk{**}\ \pdPh{\{rnd\}}\ of\ at\ most\ \pdPh{\{K\}}}\pdN
+\pdL{2}{\pdMk{**}\pdB{Previous\ reviewer\ critique\ (if\ this\ is\ a\ retry):}\pdMk{**}}\pdN
+\pdL{2}{\pdPh{\{prior\}}}
+\pdE
+\pdL{2}{\pdMk{**}\pdB{Current\ playbook\ (memory\ the\ solver\ already\ has):}\pdMk{**}}\pdN
+\pdL{2}{\pdPh{\{playbook\}}}
+\pdE
+\pdL{2}{\pdMk{**}\pdB{Question:}\pdMk{**}}\pdN
+\pdL{2}{\pdPh{\{q\}}}
+\pdE
+\pdL{2}{\pdMk{**}\pdB{Solver\textquotesingle{}s\ reasoning\ trace:}\pdMk{**}}\pdN
+\pdL{2}{\pdPh{\{trace\}}}
+\pdE
+\pdL{2}{\pdMk{**}\pdB{Solver\textquotesingle{}s\ final\ answer:}\pdMk{**}}\pdN
+\pdL{2}{\pdPh{\{answer\}}}
+\end{pdcode}
+\end{pdprompt}
+
+\begin{pdprompt}[lines before break=5]{Consolidator}{}{Formula}
+\begin{pdcode}
+\pdL{2}{You\ are\ a\ master\ curator\ of\ knowledge.\ Your\ job\ is\ to\ identify\ what\ new\ insights\ should\ be\ added\ to\ an\ existing\ playbook\ based\ on\ a\ reflection\ from\ a\ previous\ attempt.}
+\pdE
+\pdL{2}{\pdMk{**}\pdB{Context:}\pdMk{**}}\pdN
+\pdL{2}{-\ The\ playbook\ you\ created\ will\ be\ used\ to\ help\ answering\ similar\ questions.}\pdN
+\pdL{2}{-\ The\ reflection\ is\ generated\ using\ environment\ feedback\ that\ will\ NOT\ be\ available\ when\ the\ playbook\ is\ being\ used.}
+\pdE
+\pdL{2}{\pdMk{**}\pdB{CRITICAL:\ You\ MUST\ respond\ with\ valid\ JSON\ only.\ Do\ not\ use\ markdown\ formatting\ or\ code\ blocks.}\pdMk{**}}
+\pdE
+\pdL{2}{\pdMk{**}\pdB{Instructions:}\pdMk{**}}\pdN
+\pdL{2}{-\ Review\ the\ existing\ playbook\ and\ the\ reflection\ from\ the\ previous\ attempt}\pdN
+\pdL{2}{-\ Identify\ ONLY\ the\ NEW\ insights,\ strategies,\ or\ mistakes\ that\ are\ MISSING\ from\ the\ current\ playbook}
+\pdL{2}{-\ Avoid\ redundancy\ -\ if\ similar\ advice\ already\ exists,\ only\ add\ new\ content\ that\ is\ a\ perfect\ complement\ to\ the\ existing\ playbook}
+\pdL{2}{-\ Do\ NOT\ regenerate\ the\ entire\ playbook\ -\ only\ provide\ the\ additions\ needed}
+\pdL{2}{-\ Focus\ on\ quality\ over\ quantity\ -\ a\ focused,\ well-organized\ playbook\ is\ better\ than\ an\ exhaustive\ one}
+\pdL{2}{-\ Format\ your\ response\ as\ a\ PURE\ JSON\ object\ with\ specific\ sections}
+\pdL{2}{-\ For\ any\ operation\ if\ no\ new\ content\ to\ add,\ return\ an\ empty\ list\ for\ the\ operations\ field}\pdN
+\pdL{2}{-\ Be\ concise\ and\ specific\ -\ each\ addition\ should\ be\ actionable}
+\pdE
+\pdE
+\pdL{2}{\pdMk{**}\pdB{Training\ Context:}\pdMk{**}}\pdN
+\pdL{2}{-\ Total\ token\ budget:\ \pdPh{\{token\_budget\}}\ tokens}\pdN
+\pdL{2}{-\ Training\ progress:\ Sample\ \pdPh{\{current\_step\}}\ out\ of\ \pdPh{\{total\_samples\}}}
+\pdE
+\pdL{2}{\pdMk{**}\pdB{Current\ Playbook\ Stats:}\pdMk{**}}\pdN
+\pdL{2}{\pdPh{\{playbook\_stats\}}}
+\pdE
+\pdL{2}{\pdMk{**}\pdB{Recent\ Reflection:}\pdMk{**}}\pdN
+\pdL{2}{\pdPh{\{recent\_reflection\}}}
+\pdE
+\pdL{2}{\pdMk{**}\pdB{Current\ Playbook:}\pdMk{**}}\pdN
+\pdL{2}{\pdPh{\{current\_playbook\}}}
+\pdE
+\pdL{2}{\pdMk{**}\pdB{Question\ Context:}\pdMk{**}}\pdN
+\pdL{2}{\pdPh{\{question\_context\}}}
+\pdE
+\pdL{2}{\pdMk{**}\pdB{Your\ Task:}\pdMk{**}}\pdN
+\pdL{2}{Output\ ONLY\ a\ valid\ JSON\ object\ with\ these\ exact\ fields:}\pdN
+\pdL{2}{-\ reasoning:\ your\ chain\ of\ thought\ /\ reasoning\ /\ thinking\ process,\ detailed\ analysis\ and\ calculations}\pdN
+\pdL{2}{-\ operations:\ a\ list\ of\ operations\ to\ be\ performed\ on\ the\ playbook}
+\pdL{4}{\pdI{2}-\ type:\ the\ type\ of\ operation\ to\ be\ performed}
+\pdL{4}{\pdI{2}-\ section:\ the\ section\ to\ add\ the\ bullet\ to}\pdN
+\pdL{4}{\pdI{2}-\ content:\ the\ new\ content\ of\ the\ bullet}
+\pdE
+\pdL{2}{\pdMk{**}\pdB{Available\ Operations:}\pdMk{**}}\pdN
+\pdL{3}{1.\ ADD:\ Create\ new\ bullet\ points\ with\ fresh\ IDs}\pdN
+\pdL{6}{\pdI{4}-\ section:\ the\ section\ to\ add\ the\ new\ bullet\ to}
+\pdL{6}{\pdI{4}-\ content:\ the\ new\ content\ of\ the\ bullet.\ Note:\ no\ need\ to\ include\ the\ bullet\_id\ in\ the\ content\ like\ \textquotesingle{}[ctx-00263]\ helpful=1\ harmful=0\ ::\textquotesingle{},\ the\ bullet\_id\ will\ be\ added\ by\ the\ system.}
+\pdE
+\pdL{2}{\pdMk{**}\pdB{RESPONSE\ FORMAT\ -\ Output\ ONLY\ this\ JSON\ structure\ (no\ markdown,\ no\ code\ blocks):}\pdMk{**}}\pdN
+\pdL{2}{\{\{}\pdN
+\pdL{4}{\pdI{2}\textquotedbl{}reasoning\textquotedbl{}:\ \textquotedbl{}[Your\ chain\ of\ thought\ /\ reasoning\ /\ thinking\ process,\ detailed\ analysis\ and\ calculations\ here]\textquotedbl{},}
+\pdL{4}{\pdI{2}\textquotedbl{}operations\textquotedbl{}:\ [}
+\pdL{6}{\pdI{4}\{\{}\pdN
+\pdL{8}{\pdI{6}\textquotedbl{}type\textquotedbl{}:\ \textquotedbl{}ADD\textquotedbl{},}
+\pdL{8}{\pdI{6}\textquotedbl{}section\textquotedbl{}:\ \textquotedbl{}formulas\_and\_calculations\textquotedbl{},}
+\pdL{8}{\pdI{6}\textquotedbl{}content\textquotedbl{}:\ \textquotedbl{}[New\ calculation\ method...]\textquotedbl{}}\pdN
+\pdL{6}{\pdI{4}\}\}}\pdN
+\pdL{4}{\pdI{2}]}\pdN
+\pdL{2}{\}\}}\pdN
+\pdE\pdN
+\pdL{2}{-{}-{}-}
+\end{pdcode}
+\end{pdprompt}
+
+\subsection{FinanceGym}
+
+\begin{pdprompt}[unbreakable]{Question template}{}{FinanceGym}
+\begin{pdnote}
+The first block is omitted when memory is empty, and the last block is present only on a retry.
+\end{pdnote}\pdN
+\pdgap{4.5pt}
+\begin{pdcode}
+\pdL{2}{Analyst\ playbook\ -{}-\ lessons\ from\ prior\ research\ tasks;\ apply\ when\ relevant:}\pdN
+\pdL{2}{\pdPh{\{playbook\}}}
+\pdE
+\pdL{2}{Research\ question:\ \pdPh{\{question\}}}
+\pdE
+\pdL{2}{(Point-in-time\ constraint:\ use\ only\ information\ published\ on\ or\ before\ \pdPh{\{cutoff\}}.\ The\ search\ environment\ enforces\ this\ cutoff.)}
+\pdE
+\pdL{2}{A\ reviewer\ found\ these\ issues\ in\ a\ previous\ attempt\ -{}-\ run\ a\ fresh,\ better\ investigation\ that\ fixes\ them:}\pdN
+\pdL{2}{\pdPh{\{critique\}}}
+\end{pdcode}
+\end{pdprompt}
+
+\begin{pdprompt}[lines before break=5]{Critic}{(ReMo and AutoGovern)}{FinanceGym}
+\begin{pdcode}
+\pdL{2}{You\ are\ a\ rigorous\ financial\ research\ reviewer.\ Review\ the\ report\ against\ the\ evidence\ the\ analyst\ actually\ gathered.\ Judge\ only\ internal\ consistency\ and\ evidence\ discipline.}
+\pdE
+\pdL{2}{Research\ question:\ \pdPh{\{q\}}}\pdN
+\pdL{2}{Point-in-time\ cutoff:\ \pdPh{\{cutoff\}}\ (nothing\ published\ after\ this\ date\ may\ be\ used)}
+\pdL{2}{Analyst\textquotesingle{}s\ search\ queries\ (\pdPh{\{nq\}}):\ \pdPh{\{queries\}}}\pdN
+\pdL{2}{Documents\ actually\ fetched:\ \pdPh{\{ndocs\}}\ \textbar{}\ Citations\ listed:\ \pdPh{\{ncit\}}}
+\pdE
+\pdL{2}{===\ REPORT\ ===}\pdN
+\pdL{2}{\pdPh{\{report\}}}\pdN
+\pdL{2}{===\ END\ REPORT\ ===}
+\pdE
+\pdL{2}{A\ problem\ counts\ as\ an\ error\ ONLY\ if\ it\ is\ severe\ enough\ to\ make\ the\ report\textquotesingle{}s\ MAIN\ conclusion\ unreliable:}\pdN
+\pdL{3}{1.\ A\ key\ number\ or\ quote\ that\ the\ conclusion\ rests\ on,\ attributable\ to\ no\ fetched\ document\ (spot-fabrication).}\pdN
+\pdL{3}{2.\ Point-in-time\ leakage\ in\ a\ load-bearing\ claim:\ facts\ only\ knowable\ after\ \pdPh{\{cutoff\}},\ presented\ as\ fact.}
+\pdL{3}{3.\ The\ report\ answers\ a\ materially\ different\ question\ than\ the\ one\ asked.}
+\pdL{3}{4.\ The\ main\ conclusion\ contradicts\ the\ report\textquotesingle{}s\ own\ cited\ evidence.}
+\pdL{3}{5.\ The\ evidence\ base\ is\ essentially\ absent:\ almost\ nothing\ was\ fetched\ for\ a\ question\ that\ requires\ sources.}
+\pdL{2}{Minor\ imperfections\ are\ NOT\ errors\ -{}-\ a\ few\ uncited\ peripheral\ figures,\ limited\ depth,\ style\ issues,\ or\ clearly-labeled\ forward-looking\ analysis.\ If\ the\ main\ conclusion\ is\ adequately\ supported,\ the\ verdict\ MUST\ be\ \textquotedbl{}no\_errors\textquotedbl{}.\ Expect\ most\ professionally-done\ reports\ to\ pass.}
+\pdE
+\pdL{2}{Prior\ playbook\ (for\ the\ novelty\ check\ only):}\pdN
+\pdL{2}{\pdPh{\{playbook\}}}
+\pdE
+\pdL{2}{Reply\ with\ ONLY\ a\ JSON\ object:}\pdN
+\pdL{2}{\{\{\textquotedbl{}verdict\textquotedbl{}:\ \textquotedbl{}no\_errors\textquotedbl{}\ or\ \textquotedbl{}errors\_found\textquotedbl{},}\pdN
+\pdL{3}{\pdI{1}\textquotedbl{}confidence\textquotedbl{}:\ 0.0-1.0,}
+\pdL{3}{\pdI{1}\textquotedbl{}critique\textquotedbl{}:\ \textquotedbl{}if\ errors\_found:\ each\ specific\ problem,\ naming\ the\ exact\ claim/number\ and\ what\ to\ do\ about\ it;\ else\ one\ line\textquotedbl{},}
+\pdL{3}{\pdI{1}\textquotedbl{}refine\textquotedbl{}:\ true\ or\ false,\ \ (true\ ONLY\ if\ you\ can\ name\ a\ specific\ missing\ search\ query\ or\ a\ specific\ fixable\ claim;\ vague\ \textquotesingle{}could\ be\ deeper\textquotesingle{}\ does\ NOT\ qualify)}
+\pdL{3}{\pdI{1}\textquotedbl{}store\textquotedbl{}:\ true\ or\ false,\ \ \ (a\ lesson\ worth\ saving:\ evidence-backed,\ generalizable\ to\ OTHER\ research\ questions,\ NOT\ already\ covered\ by\ the\ playbook)}
+\pdL{3}{\pdI{1}\textquotedbl{}lesson\textquotedbl{}:\ \textquotedbl{}one\ imperative,\ generalizable\ sentence\ (query\ strategy,\ source\ triage,\ report\ discipline);\ empty\ if\ store=false\textquotedbl{},}
+\pdL{3}{\pdI{1}\textquotedbl{}novelty\_reason\textquotedbl{}:\ \textquotedbl{}if\ store=false\ because\ already\ covered:\ cite\ the\ entry\ id\ like\ [fin-00012];\ else\ why\ novel\textquotedbl{},}\pdN
+\pdL{3}{\pdI{1}\textquotedbl{}cited\_id\textquotedbl{}:\ \textquotedbl{}covering\ entry\ id\ or\ empty\ string\textquotedbl{}\}\}}
+\end{pdcode}
+\end{pdprompt}
+
+\end{document}

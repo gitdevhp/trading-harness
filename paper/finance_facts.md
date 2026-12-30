@@ -510,6 +510,8 @@ Quotes are from TEX with LaTeX markup removed.
 - F272 [design] The HARNESS+MEMORY rerun's serving setting is not recorded in MEMLOG; run_stage1.sh defaults to PREFIX_CACHING=on and says memlog "is served as the campaign was (PREFIX_CACHING=on)". Source: run_stage1.sh:99, 174. The shadows (which replay the memlog cells) record prefix caching on (SHAD:11). Confirm prefix_caching.memlog in the Stage 1 RUN_CONFIG before stating the rerun's setting as fact.
 - F273 [design] Step 0 treats REMO and AUTOGOV as a logically identical pair in check 0.3 (F111) and records the same role-call counts for both apart from the consolidator: debater 590, solver 1,770, reflector 180; consolidator 184 (REMO) vs 180 (AUTOGOV). Source: S0:110-111.
 - F274 [design] HARNESS's script (ReAct/yesharnessgpt.py) applies the harness through its own implementation (harness_replay.react_apply), and Step 0 rebuilds HARNESS's pre-harness proposal from its executed weights (p proportional to x / f). Source: CODE research/step0/ladder.py:39-46.
+- F275 [computed] Governed vs ungoverned pairs, the comparison behind the peer's 38% (F028): AUTOGOV vs REMO +0.6% tokens, return 44.00% vs 44.48% (F093); DEBATER+STOP vs HARNESS+DEBATER -16.3% tokens, identical decision logic, return 47.89% vs 52.80% (F095, F083); ADAP vs DUAL -25.9% tokens, return 47.69% vs 45.14%, +2.55 pp (F091, F084), inside the 4.79 pp band of F190 (used descriptively; the band was registered for BASE vs HARNESS). ADAP beats DUAL in return and Sharpe in 4 of 6 universes (F087).
+- F276 [computed] Against BASE (48.44%, same code path): DEBATER+STOP -0.55 pp, ADAP -0.75 pp, both within one point; HARNESS +3.01 pp (BASE - HARNESS = -3.005, F190), inside the band. computed: F102, F190.
 
 ---
 

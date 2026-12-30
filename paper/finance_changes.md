@@ -65,6 +65,14 @@ The main text says "port" and states both deviations: a monthly reflection adds 
 - Main text: port caveat, FinanceGym reconciliation, model outside the peer's Section 4.1, gpt-oss-120b critic and task-level admitted fraction, one-sided p for B1, framing difference for B3, Sharpe and volatility caveat, interval clustering notes, and a closing that keeps the 0.74 upper bound. The early-stop count from the draft (F241) is no longer used.
 - Appendix: look-ahead limited to the harness; HARNESS's separate harness implementation; uncommitted Step 0 code and the narrow meaning of "registered"; d12 direction and the serving-noise share of round-to-round variation; share wording; placebo and pooled caveat for the memory gaps; Fisher independence caveat; low power of the lesson backtest; NVDA in five of six universes; -0.61 instead of -0.62 for the run-2/3 rerun gap (F186); "indistinguishable from" in place of "matches"; pretraining and universe-selection limits.
 
+## 2026-12-30: governed vs ungoverned savings
+
+- Cost paragraph (main text): says outright that the 38% compares a governed system with its ungoverned counterpart, and that the two governed systems that engaged did save: DEBATER+STOP 16.3% fewer tokens than HARNESS+DEBATER with the same decisions, ADAP 25.9% fewer than DUAL at a slightly higher return (47.69% vs 45.14%, inside the noise band). Adds that both are within a point of BASE and that HARNESS's 3.0 pp lead over BASE is inside the band too (F275, F276).
+- Half-page version: one sentence on ADAP's 26% saving at a similar return; wording tightened elsewhere (no caveat dropped) so it still fits the space left on the peer's last page of main text.
+- Appendix token subsection: ADAP's +2.55 pp over DUAL, inside the band (descriptive), and 4 of 6 universes better in return and Sharpe (F087).
+- Note to peer: one line on where governance did save tokens.
+- New: full_paper.tex (peer paper + full section + appendix) and full_paper_short.tex (half-page variant), with preview PDFs. Figures show as placeholders and citations as "?" because his fig/ and .bib are not in the repository.
+
 ## Status labels used in the text
 
 - Registered: the Step 0 gates (0.2 to 0.8 and power), the two Stage 1 gates (pilot A3 vs A4, and BASE), and the Study 2 decisions on B1 and B3. "Registered" means only that the reporting rule was fixed before the analysis ran; the plan classifies all 2024 diagnostics as exploratory (F018), and the appendix says so.
@@ -82,4 +90,4 @@ The main text says "port" and states both deviations: a monthly reflection adds 
 7. The abstract: the note suggests the peer narrow "across general agentic and financial tasks" or point to Section 5.4.
 8. Prefix caching for future runs: the pilot allows caching off, but gate 0.3 chose the duplicate-BASE noise floor (F112, F177, F262). Confirm what the held-out plan will use.
 9. Cross-references: the section uses the peer's labels `sec:setup`, `sec:autogov-bridge`, `sec:autogov-eval`, `alg:remo`, `alg:autogov`, `tab:financegym`, `tab:ablation-k` and `app:memory-check`, plus "Finding 1" by name (the peer's Section 4.2 has no label). The standalone file stubs them with the numbers they carry in the peer paper. The systems table uses `>{\raggedright\arraybackslash}p{...}`, which needs the `array` package; the peer loads `colortbl`, which loads `array`.
-10. Length: the section is about 860 words, longer than the 450 to 500 a reviewer asked for. The extra length is the caveats other review findings required in the main text (port, identical-logic pair, B1, framing, Sharpe, FinanceGym). If the peer wants it shorter, the Study 2 paragraph and the Sharpe sentence can move to the appendix with a one-line pointer.
+10. Length: the section is about 920 words (860 before the governed-pairs sentences of 2026-12-30), longer than the 450 to 500 a reviewer asked for. The extra length is the caveats other review findings required in the main text (port, identical-logic pair, B1, framing, Sharpe, FinanceGym). If the peer wants it shorter, the Study 2 paragraph and the Sharpe sentence can move to the appendix with a one-line pointer.

@@ -5,10 +5,11 @@
 \label{sec:finance-stress}
 
 AutoGovern decides from signals available to the critic (Section~\ref{sec:autogov-bridge}), and the financial tasks of Section~\ref{sec:setup} have reference answers or expert rubrics.
-We also ran ports of Algorithms~\ref{alg:remo} and~\ref{alg:autogov} on monthly portfolio management, where an allocation has no reference answer and the only later feedback is one month of realized returns (\texttt{Qwen2.5-32B-Instruct-AWQ}, six stock universes, 11 monthly decisions in 2024, three runs; Appendix~\ref{app:finance}).
+We ran ports of Algorithms~\ref{alg:remo} and~\ref{alg:autogov} on monthly portfolio management, where an allocation has no reference answer and the only later feedback is one month of realized returns (\texttt{Qwen2.5-32B-Instruct-AWQ}, six stock universes, 11 monthly decisions in 2024, three runs; Appendix~\ref{app:finance}).
 The critic accepted 11 of 3{,}155 reviewed proposals (0.35\%), whereas on AppWorld the \texttt{gpt-oss-120b} critic admits 81.0\% of tasks at $K{=}1$ and 99.4\% at $K{=}5$ (Table~\ref{tab:ablation-k}).
 ReMo's admission rule therefore stored critic lessons in 4 of 198 months and AutoGovern's storage rule in none, and AUTOGOV used 0.6\% more tokens than REMO, against the 38\% average saving of Section~\ref{sec:autogov-eval}.
-Per decision, refinement added 0.33\,pp/month [$-$0.08, 0.74] and memory alone $-$0.38 [$-$1.11, 0.36], and none of the 224 testable entries in final memory passed our backtest in both the pre-2024 and 2024 windows, though most match too few months to pass.
-In a pre-registered test, the outcome judge that confirms lessons from realized returns could not tell true from false lessons when shown one month of absolute returns (AUC 0.52), and our primary outcome-bias hypothesis was not supported.
-In the terms of Section~\ref{sec:autogov-bridge}, the benefit term was indistinguishable from zero while every self-improving system used 2.5 to 8.5 times as many tokens as a single attempt, although 11 decision months cannot rule out gains up to the upper end of the refinement interval.
-Governing self-improvement in such domains therefore needs a signal that verifies marginal value before refinement or memory is allowed to spend.
+A variant that stores only lessons confirmed by the next month's returns used 26\% fewer tokens than the ungoverned dual system at a similar return.
+Per decision, refinement added 0.33\,pp/month [$-$0.08, 0.74] and memory alone $-$0.38 [$-$1.11, 0.36], and none of the 224 testable lessons in final memory passed our backtest in both the pre-2024 and 2024 windows, though most had too few months to pass.
+In a pre-registered test, that variant's outcome judge could not tell true from false lessons from one month of absolute returns (AUC 0.52), and our primary outcome-bias hypothesis was not supported.
+In the terms of Section~\ref{sec:autogov-bridge}, the benefit term was indistinguishable from zero while every self-improving system used 2.5 to 8.5 times as many tokens as a single attempt, although 11 decision months cannot rule out gains up to 0.74\,pp/month.
+Such domains need a signal that verifies marginal value before refinement or memory is allowed to spend.
