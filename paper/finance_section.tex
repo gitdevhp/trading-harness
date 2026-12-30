@@ -1,0 +1,89 @@
+% Finance stress test: main-text subsection for the end of Section 5 (after "Results").
+% Uses \sd, booktabs. Cross-references to the peer paper: sec:setup, sec:autogov-bridge,
+% sec:autogov-eval, alg:remo, alg:autogov, tab:financegym, tab:ablation-k, app:memory-check.
+% Every number is in paper/finance_facts.md (fact ids in finance_changes.md).
+
+\subsection{Stress Test: Governance Without a Verifiable Signal}
+\label{sec:finance-stress}
+
+AutoGovern decides from signals available to the critic (Section~\ref{sec:autogov-bridge}).
+The financial tasks of Section~\ref{sec:setup} have reference answers or expert rubrics, and on FinanceGym ReMo improves on FinanceHarness (31.9 to 32.8, Table~\ref{tab:financegym}).
+We test governance where the critic has almost nothing to check: monthly portfolio management, in which an allocation has no reference answer and the only later feedback is one month of realized returns.
+
+\textbf{Setup.}
+All roles use \texttt{Qwen2.5-32B-Instruct-AWQ}, a model outside Section~\ref{sec:setup}, on vLLM at temperature 0.
+Each system rebalances monthly through 2024 (11 decisions) in six overlapping universes of 7 to 40 anonymized stocks, in three runs with different asset-label orders.
+A fixed rule-based harness turns the solver's weights into trades; HARNESS is a single attempt (the role of FinanceHarness), and BASE is the same attempt in the code base of the other systems.
+REMO and AUTOGOV port Algorithms~\ref{alg:remo} and~\ref{alg:autogov} to the monthly stream: their admission and storage rules govern the critic's lessons, and AUTOGOV freezes memory after three months without a new lesson, in place of the window of Appendix~\ref{app:memory-check}.
+In every memory system, including HARNESS+MEMORY, which has no critic, a monthly reflection call on realized returns also adds lessons outside these rules (Appendix~\ref{app:fin-systems}).
+In ADAP, AutoGovern with outcome-grounded storage, the same call acts as an outcome judge that must confirm a critic lesson from the next month's returns before it is stored.
+Because we had already seen 2024, we read all results as diagnostics, although each reporting rule was fixed before its analysis ran.
+Per-decision effects are in pp of one-month net return (pp/month), with 95\% intervals clustered by the 11 decision months unless noted.
+
+\textbf{The critic's signals almost never fired.}
+The critic accepted 11 of 3{,}155 reviewed proposals (0.35\%, Table~\ref{tab:finance-main}), whereas on AppWorld the \texttt{gpt-oss-120b} critic admits 81.0\% of tasks at $K{=}1$ and 99.4\% at $K{=}5$ (Table~\ref{tab:ablation-k}).
+ReMo's admission rule stored critic lessons in 4 of 198 months, one per accept, and AutoGovern's storage rule in none, so their memories were filled mostly by the ungoverned monthly reflection.
+None of the 224 testable entries in final memory (of 546) passed our registered backtest in both the pre-2024 and 2024 windows, though most match too few months to pass (Appendix~\ref{app:fin-lessons}).
+
+\textbf{Refinement and memory added no measurable value.}
+Refinement in HARNESS+DEBATER adds 0.33\,pp/month over the first proposal [$-$0.08, 0.74], and HARNESS+MEMORY's gap to HARNESS is $-$0.38 [$-$1.11, 0.36] across code paths; at the same states, real memory against none changes its return by $-$0.078 [$-$0.669, 0.506] (exploratory, 10 clusters).
+DUAL, REMO and AUTOGOV, which show memory to the solver every month, trail HARNESS+DEBATER by 0.52 to 0.58\,pp/month with intervals that exclude zero, and the loss is in asset selection; ADAP, whose solver saw memory in 45 of 198 months, does not trail its twin detectably.
+These gaps are fragile: the two refinement-only systems, which share decision logic, differ by 0.32\,pp/month [$-$0.02, 0.68], the gap pooled over all five memory pairs is $-$0.41 [$-$0.84, 0.03], and without run~1, whose canonical label order carries a position bias, only REMO's interval excludes zero (Appendix~\ref{app:fin-decomp}).
+Unlike in Finding~1, the two mechanisms were not complementary here.
+Equal weight, which is less volatile, also has a higher Sharpe ratio (1.99) than any LLM system (Appendix~\ref{app:fin-results}).
+
+\textbf{AutoGovern saved no tokens over ReMo.}
+AUTOGOV used 0.6\% more tokens than REMO, against the 38\% average saving of Section~\ref{sec:autogov-eval}.
+DEBATER+STOP, refinement with ADAP's stopping rules, uses 16.3\% fewer tokens than HARNESS+DEBATER by skipping a final review that cannot change the trade; its stopping rules never changed a decision, so its 4.91\,pp lower total return reflects serving noise (Appendix~\ref{app:fin-determinism}).
+ADAP uses 25.9\% fewer than DUAL; it skips the same review, makes half as many consolidator calls (10 against 21 per universe) and shows memory to its solver in 45 of 198 months.
+It still uses 30.0\% more tokens than DEBATER+STOP, its memoryless twin, for a per-decision gap of $-$0.03\,pp/month [$-$0.30, 0.24].
+
+\textbf{The outcome judge could not verify lessons from one month of absolute returns.}
+In a pre-registered study, the judge rated 800 constructed cases (50 templates) in which the named assets' mean return is equal weight plus or minus 3\,pp, which fixes each lesson's truth.
+The primary hypothesis, that it confirms false lessons more often when the market moves in their favour, was not supported (0.010 [$-$0.030, 0.050], one-sided $p = 0.41$).
+Shown absolute returns, as in production, the judge could not tell true from false lessons (0.045 [0.000, 0.095], AUC 0.52); shown returns relative to equal weight, it discriminated somewhat (0.070 [0.005, 0.135]), but the framings do not differ detectably (0.025 [$-$0.055, 0.105]; clustered by template, Appendix~\ref{app:fin-study2}).
+
+In the terms of Section~\ref{sec:autogov-bridge}, the benefit term $\mathbb{E}[\Delta R \mid s,a]$ was indistinguishable from zero or negative in 2024, while every self-improving system used 2.5 to 8.5 times as many tokens as a single attempt (BASE).
+AutoGovern's stop, storage and freeze almost never engaged, so AUTOGOV behaved as REMO, with as many critic reviews and solver calls (590 and 1{,}770); this test therefore probes the premise of governance and the critic signals it relies on, and it does not exercise AutoGovern's controller.
+Governing self-improvement in such domains needs a signal that verifies marginal value, such as a backtest of each lesson before it is stored (Appendix~\ref{app:fin-future}), although 11 decision months cannot rule out per-decision gains up to the upper end of the refinement interval (0.74\,pp/month).
+
+\begin{table}[t]
+\centering
+\setlength{\tabcolsep}{5pt}
+\begin{tabular}{llrrrl}
+\toprule
+ & Return & & Tokens & Critic & Effect, pp/month \\
+System & (\%) & Sharpe & ($\times 10^3$) & accepts & [95\% CI] \\
+\midrule
+\multicolumn{6}{l}{\textit{Single attempt}} \\
+HARNESS         & 51.44 \sd{2.23} & 1.79 & n/a & & \\
+BASE            & 48.44           & 1.70 & 45.3 & & \\
+\midrule
+\multicolumn{6}{l}{\textit{Refinement only}} \\
+HARNESS+DEBATER & 52.80 \sd{1.08} & 1.76 & 263 & 0/594 & $+$0.33 [$-$0.08, 0.74]$^{a}$ \\
+DEBATER+STOP    & 47.89 \sd{1.63} & 1.67 & 220 & 0/396 & $+$0.06 [$-$0.29, 0.43]$^{a}$ \\
+\midrule
+\multicolumn{6}{l}{\textit{Memory only}} \\
+HARNESS+MEMORY  & 45.91 \sd{5.63} & 1.69 & 114 & & $-$0.38 [$-$1.11, 0.36]$^{b,\dagger}$ \\
+\midrule
+\multicolumn{6}{l}{\textit{Refinement and memory}} \\
+DUAL            & 45.14 \sd{2.43} & 1.58 & 386 & 4/589 & $-$0.52 [$-$0.94, $-$0.08]$^{b}$ \\
+REMO            & 44.48 \sd{3.55} & 1.56 & 357 & 4/590 & $-$0.54 [$-$0.94, $-$0.14]$^{b}$ \\
+AUTOGOV         & 44.00 \sd{1.18} & 1.60 & 359 & 3/590 & $-$0.58 [$-$1.11, $-$0.03]$^{b}$ \\
+ADAP            & 47.69 \sd{3.03} & 1.66 & 286 & 0/396 & $-$0.03 [$-$0.30, 0.24]$^{b}$ \\
+\midrule
+\multicolumn{5}{l}{Same decision logic: HARNESS+DEBATER $-$ DEBATER+STOP} & $+$0.32 [$-$0.02, 0.68]$^{b}$ \\
+\bottomrule
+\end{tabular}
+\caption{Stress test on monthly portfolio management, 2024.
+Return: total return, mean over six universes \sd{SD across three runs}.
+Each cell's return is a single draw under serving noise (the campaign was served with vLLM prefix caching on, under which identical runs diverged; Appendix~\ref{app:fin-determinism}): HARNESS+DEBATER and DEBATER+STOP share decision logic yet differ by 4.91\,pp, and the registered noise band for an 18-cell mean difference is 4.79\,pp (Appendix~\ref{app:fin-results}).
+Sharpe: annualized, zero risk-free rate (equal weight: 1.99).
+Tokens: thousands per universe-year (HARNESS logs none).
+Critic accepts: accepts over reviews in 198 decisions; blank where there is no critic.
+DUAL stores every month's lessons.
+$^{a}$Refinement increment: final minus first proposal, wild cluster bootstrap; our analysis reports these increments only with this method, which the placebo check suggests is anti-conservative with all runs, and both intervals contain zero.
+$^{b}$Gap to the memoryless twin (HARNESS for HARNESS+MEMORY; HARNESS+DEBATER for DUAL, REMO and AUTOGOV; DEBATER+STOP for ADAP), month-block permutation.
+$^{\dagger}$Crosses code paths: HARNESS runs from a separate script.}
+\label{tab:finance-main}
+\end{table}

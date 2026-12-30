@@ -1,0 +1,639 @@
+\documentclass{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{times}
+\usepackage[colorlinks,citecolor=blue,bookmarksnumbered]{hyperref}
+\usepackage{url}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{xcolor}
+\usepackage{colortbl}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage[margin=1in]{geometry}
+
+% Standard deviation annotation: small grey text in parentheses
+\newcommand{\sd}[1]{{\footnotesize\color{black!60}(#1)}}
+
+\title{Extending ReMo and AutoGovern to Financial Portfolio Management}
+\author{}
+\date{}
+
+\begin{document}
+
+\maketitle
+
+\section{Financial Portfolio Management Extension}
+\label{sec:finance}
+
+\subsection{Motivation, Hypothesis, and Project Setup}
+
+Although ReMo has already shown to reduce token expenditure while maintaining strong
+performance in structured agentic tasks, there is no stress test on the effectiveness
+of this system in similar repeating tasks with a varying environment, signals, and
+resulting outcomes. While tasks like Formula and FinanceGym are still financial tasks,
+they still revolve around an objective correct or incorrect answer. This section
+explores the effectiveness of ReMo in an asset trading environment, where the most
+efficient route to profitability, risk management, and ``correctness'' remain in an
+uncertain grey area for all traders. There is no reference answer to check against;
+the same allocation that works in one market regime can destroy value in the next.
+
+The strength of this adaptive system may drop in this environment, resulting from
+the lack of ability to adapt quickly enough to the fast-changing environment,
+especially when the reorganization of the portfolio occurs sporadically on a monthly
+basis rather than on every data update. The memory consolidated from last month's
+process may actively misguide the solver this month, and debate that usually improves
+the solver's decision making in a more stable market may introduce counterproductive
+noise in a more volatile one.
+
+To test this idea, we evaluate ten systems across six equity universes over the 2024
+calendar year. We utilized these six universes to capture multiple, varying environment
+types to best simulate the release of this system into a random portfolio environment.
+Focusing on how the different systems react to varying universes reveals the strengths
+and weaknesses of each internal working of ReMo, strengthening the concept behind ReMo
+for these repeating yet randomly varying tasks, and revealing the potential behind how
+ReMo can selectively utilize its internal capabilities toward a more token-optimized,
+while still strong, decision system. Contrary to the general agentic results of the
+preceding sections, we find that combining both debate and memory in a dual system does
+not outperform the best individual component in the financial domain. Debate seems to
+help the most in high-dispersion markets, while memory lowers returns in most universes.
+Adaptive governance (ADAP) matches or slightly improves on the dual system while using
+about a quarter fewer tokens, and it has the smallest typical run-to-run spread within a
+universe of any memory system.
+
+\subsection{The Trading Harness and Systems Under Study}
+
+The trading signal guided trading harness (HARNESS) is a scaffold that extends the LLM
+by providing an array of overall market trend and prior data outlook before each monthly
+portfolio rebalancing. At each rebalance, the harness condenses these market signals
+(price levels, the 20-, 50-, and 200-day moving averages, one- and six-month momentum,
+and one-month volatility) into a compact structured prompt. Every asset is anonymized
+(ASSET\_A, ASSET\_B, \ldots), so the model never sees company names or tickers. The Qwen
+model (Qwen2.5-32B-Instruct-AWQ, via vLLM) produces allocation weights for the universe,
+which the harness first adjusts with a momentum and trend overlay. The harness then
+scales the portfolio down toward a 22\% volatility target whenever the estimated
+portfolio volatility is above 25\%, and lastly scales the weights by market breadth
+before execution.
+
+Table~\ref{tab:systems} depicts the internal specifications of the ten systems. QWEN and
+REACT are no-memory, no-refinement baselines. HARNESS is the scaffold without
+self-improvement. HARNESS+MEMORY and HARNESS+DEBATER are the memory-only ($K{=}1$) and
+refinement-only ($M{=}\emptyset$) special cases of ReMo applied to the HARNESS,
+respectively. DUAL combines both ($K{=}3$, memory enabled) under a fixed policy that
+stores the lessons of every month. REMO adds ReMo's admission rule (Algorithm~1), where
+a month's critic lessons are only stored if the critic accepts the final proposal.
+AUTOGOV is the AutoGovern controller (Algorithm~2), which lets the critic stop the
+debate early and only stores critic lessons when the month is admitted and the critic
+judges them as new. Its memory updates also freeze after three consecutive months where
+the critic marks no lesson as new. ADAP extends AutoGovern with outcome grounding.
+Instead of requiring the month to be admitted, ADAP only stores a critic lesson after
+the next month's realized returns confirm it, and the solver only sees lessons that have
+been confirmed. In addition, ADAP's debate skips the final review and stops once the
+allocation stops changing. DEBATER+STOP applies ADAP's stopping rules to the debater
+without any memory, which isolates what memory adds to ADAP.
+
+\begin{table}[h]
+\centering
+\setlength{\tabcolsep}{5pt}
+\begin{tabular}{llll}
+\toprule
+System & Debate & Memory & Governance \\
+\midrule
+QWEN              & -- & -- & -- \\
+REACT             & -- & -- & -- \\
+HARNESS           & -- & -- & -- \\
+HARNESS+MEMORY    & -- & \checkmark & -- \\
+HARNESS+DEBATER   & \checkmark & -- & -- \\
+DUAL              & \checkmark & \checkmark & -- \\
+REMO              & \checkmark & \checkmark & admission (ReMo, Alg.~1) \\
+AUTOGOV           & \checkmark & \checkmark & AutoGovern (Alg.~2) \\
+ADAP              & \checkmark & \checkmark & AutoGovern + outcome grounding \\
+DEBATER+STOP      & \checkmark & -- & ADAP's stopping rules \\
+\bottomrule
+\end{tabular}
+\caption{The ten LLM system harness structures.}
+\label{tab:systems}
+\end{table}
+
+\subsection{Equity Universes and Metrics}
+
+We evaluate across six equity universes with distinct market character:
+\textbf{tech18} (18 large-cap stocks, mostly technology; high concentration, rapid rotation),
+\textbf{mag7} (7 mega-cap technology names; extremely concentrated, low
+intra-universe dispersion),
+\textbf{balanced15} (15 stocks spanning technology, healthcare, financials, energy,
+and consumer staples; moderate dispersion),
+\textbf{sp30} (30 large-cap S\&P\,500 stocks; high dispersion, broad sector
+exposure),
+\textbf{diversified40} (40 stocks across technology, consumer, healthcare, financials,
+energy, and industrials; highest dispersion), and
+\textbf{volatile25} (25 stocks selected for high realized volatility; high beta,
+high dispersion).
+
+We report the Total Return (\%), CAGR (\%), Annualized Volatility (\%), Sharpe Ratio
+($\sqrt{252}$ annualized, zero risk-free rate), Sortino Ratio, Calmar Ratio, and Maximum
+Drawdown (\%) over the 2024 calendar year for each system. Token usage (LLM calls and
+total tokens) is also tracked per universe for every system except QWEN, REACT, and
+HARNESS, which do not log tokens. All results are averaged across three runs. Because
+decoding is greedy (temperature 0, with the model's default repetition penalty of 1.05)
+and every run reads the same stored price data, rerunning a full run with the assets in
+the same order would reproduce every number exactly. Instead, each run lists the assets
+of every universe in a different fixed order, which changes their anonymous labels too.
+The information given to each system stays identical, so the spread across runs measures
+how sensitive each system is to changes in its prompt that carry no information.
+
+\subsection{Results}
+
+Table~\ref{tab:main-finance} reports the performance of each system averaged across
+all six universes, as the mean \sd{standard deviation} across the three runs.
+Detailed results appear in Appendix~\ref{app:per-universe}. Two of the systems,
+HARNESS+DEBATER and DEBATER+STOP, follow the same decision logic in 2024
+(Finding~F9), but their mean returns still differ by 4.91pp. Because of this, we treat
+any difference of about 5pp or less between two systems as too small to separate from
+noise.
+
+\begin{table}[t]
+\centering
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lrrrrrrr}
+\toprule
+System & TotalRet\% & CAGR\% & AnnVol\% & Sharpe & Sortino & Calmar & MaxDD\% \\
+\midrule
+QWEN            & 34.38 \sd{0.12} & 34.54 & 16.87 & 1.90 \sd{0.05} & 1.83 & 2.93 & $-$12.44 \\
+REACT           & 38.81 \sd{0.00} & 38.99 & 17.83 & \textbf{1.99} \sd{0.00} & \textbf{1.91} & \textbf{3.16} & $-$13.08 \\
+HARNESS         & 51.44 \sd{2.23} & 51.69 & 24.71 & 1.79 \sd{0.10} & 1.81 & 2.95 & $-$17.84 \\
+\midrule
+HARNESS+MEMORY  & 45.91 \sd{5.63} & 46.13 & 23.50 & 1.69 \sd{0.12} & 1.73 & 2.66 & $-$17.29 \\
+HARNESS+DEBATER & \textbf{52.80} \sd{1.08} & \textbf{53.06} & 25.67 & 1.76 \sd{0.03} & 1.81 & 3.05 & $-$17.59 \\
+DUAL            & 45.14 \sd{2.43} & 45.36 & 24.80 & 1.58 \sd{0.06} & 1.62 & 2.63 & $-$17.65 \\
+\midrule
+REMO            & 44.48 \sd{3.55} & 44.69 & 25.41 & 1.56 \sd{0.12} & 1.59 & 2.46 & $-$18.49 \\
+AUTOGOV         & 44.00 \sd{1.18} & 44.21 & 24.65 & 1.60 \sd{0.04} & 1.62 & 2.44 & $-$18.33 \\
+ADAP            & 47.69 \sd{3.03} & 47.92 & 25.26 & 1.66 \sd{0.09} & 1.69 & 2.77 & $-$17.60 \\
+DEBATER+STOP    & 47.89 \sd{1.63} & 48.12 & 25.25 & 1.67 \sd{0.07} & 1.70 & 2.81 & $-$17.53 \\
+\bottomrule
+\end{tabular}
+\caption{Cross-universe averages (mean across 6 equity universes), shown as mean
+\sd{std across 3 runs} for total return and Sharpe ratio. Best per column in bold.}
+\label{tab:main-finance}
+\end{table}
+
+\paragraph{Finding F1: The Plain LLM Generates Positive Returns but Poor Risk
+Management.} The plain Qwen model (\textbf{QWEN}), without any scaffold, produces a
+positive mean total return of 34.38\%. However, QWEN only sees the current price of each
+asset and its own current portfolio, with no price history or indicators, so this return
+mostly reflects the strong 2024 market rather than any use of market signals. The model
+also struggles to translate its decisions into disciplined risk management. The Sharpe
+ratio of 1.90 is achieved through lower realized volatility (16.87\% annualized) rather
+than through strong risk-adjusted decision making. Without any signals, the model's
+position sizing has nothing to concentrate on. In high-volatility universes, where
+effective risk management matters most, QWEN's performance degrades significantly
+(volatile25: 29.84\% total return, Sharpe 1.35), showcasing that raw model decisions
+without a structured harness cannot effectively translate market knowledge into
+consistent portfolio returns.
+
+\paragraph{Finding F2: ReAct Provides Modest Gains with a Fixed Allocation Pattern.}
+Adding a ReAct reasoning loop (\textbf{REACT}) improves mean total return to 38.81\%
+($+$4.43pp) and gives the highest mean Sharpe (1.99) and Calmar (3.16) ratios of any
+system. Like QWEN, REACT only gets current prices from its market tool, and its other
+tool reports the portfolio. REACT's results are virtually identical across all three
+runs, with a standard deviation of at most 0.01pp in every universe, even though each
+run lists the assets in a different order. REACT therefore allocates almost exactly the
+same way regardless of the asset labels, which is consistent with a near equal-weight
+portfolio. A portfolio like this explains its low volatility (17.83\%) and high
+risk-adjusted ratios. REACT is strongest relative to QWEN in mag7 (64.37\% vs.\ QWEN's
+49.24\%) and volatile25 (35.71\% vs.\ 29.84\%). However, REACT's gains are sporadic:
+tech18, balanced15, sp30, and diversified40 improve only slightly (0.73pp to 2.37pp),
+and even in volatile25 REACT adds only 5.87pp while harness systems gain much more. In
+this way, the internalized reasoning loop lacks the market-specific structural help
+needed to translate LLM decisions into consistent returns across all regimes.
+
+\paragraph{Finding F3: The Harness Provides the Largest Single Performance Leap.} Adding
+the harness scaffold (\textbf{HARNESS}) drives mean total return to 51.44\%, a gain of
+$+$12.63pp over REACT and $+$17.06pp over QWEN\@. This improvement can be observed
+across all six universes, showing that the harness's compact market-signal generation
+and disciplined position sizing turn the LLM's decisions into real returns. The harness
+converts LLM signals into more efficient allocation decisions while enabling consistent
+portfolio-level risk constraints. This gain comes with higher volatility (24.71\% vs.\
+17.83\% for REACT), so the harness's Sharpe ratio of 1.79 is still below those of both
+price-only baselines. Compared to REACT, the harness also produces consistent strong
+performance across all universes rather than sporadic improvements in only a few. The
+harness therefore validates the core hypothesis of the previous sections, that
+structured scaffolding is needed for self-improvement to operate on a strong and
+reliable foundation.
+
+\paragraph{Finding F4: Intra-Period Debate is the Dominant Harness Extension.}
+\textbf{HARNESS+DEBATER} achieves the highest return of any configuration: 52.80\% mean
+total return, Sharpe 1.76, Calmar 3.05, and mean MaxDD of $-$17.59\%. On average,
+HARNESS+DEBATER improves over HARNESS by $+$1.36pp and increases the Calmar ratio from
+2.95 to 3.05, meaning that debate-enabled portfolios produce about 3\% more return per
+unit of drawdown, although this lead is within the noise level described above.
+
+The value behind a debater is most visible in high-dispersion markets. In volatile25,
+HARNESS+DEBATER produces 70.54\% total return vs.\ HARNESS's 66.01\%, a 4.53pp
+improvement, while at the same time reducing MaxDD from $-$20.03\% to $-$19.30\% and
+raising the Calmar ratio from 3.35 to 3.78. The Sortino ratio also rises from 2.03 to
+2.16, suggesting that the gains accumulate disproportionately to the upside. High
+intra-universe dispersion produces wide ranges of possible asset allocations, and the
+debater's pressure on the solver's thesis may prevent overconfidence in trending assets.
+This pattern is also seen in sp30 ($+$2.38pp) and diversified40 ($+$6.28pp), so it does
+not appear to be exclusive to smaller, high-beta universes. The commonality across all
+three is that they are high-dispersion markets. Except for diversified40, however, these
+gaps are smaller than the run-to-run spread (Appendix~\ref{app:per-universe}), so the
+pattern is only suggestive.
+
+In the three universes where HARNESS+DEBATER underperforms (tech18, mag7, balanced15),
+all of which are higher-concentration, lower-dispersion markets, the debater cannot form
+an effective counter-thesis when the solver's conviction already follows the dominant
+directional signal. This results in noise and confusion rather than meaningful
+correction, suggesting that debate functions as a regime-dependent correction mechanism
+rather than a universal improvement. As with the gains in volatile25 and sp30, the gaps
+in these three universes ($-$2.49, $-$1.59, and $-$0.95pp) are all smaller than
+HARNESS+DEBATER's run-to-run spread.
+
+\paragraph{Finding F5: Memory Shows Regime-Dependent Value.} \textbf{HARNESS+MEMORY}
+produces a mean total return of 45.91\%, 5.53pp below HARNESS, and memory lowers return
+in five of the six universes. The effect of memory, though, depends heavily on the
+regime. Memory performs best in universes characterized by persistent momentum,
+volatile25 ($+$1.19pp over HARNESS, Calmar 3.41) and sp30 ($-$0.54pp), where resurfacing
+prior-period conviction holds its value by reinforcing signals that continue to
+contribute across months. Both of these gaps, however, are well within HARNESS+MEMORY's
+run-to-run spread in those universes (14.86pp and 13.92pp).
+
+Memory performs the worst in universes with rapid rotation of patterns (tech18
+($-$10.29pp), mag7 ($-$8.64pp), and diversified40 ($-$8.87pp)). In tech18, in
+particular, the concentrated high-growth universe rotates rapidly enough that prior
+memory becomes a negative anchoring bias. Basically, the assets that drove returns
+three months ago are not the assets driving returns today, and stored memory actively
+misleads and adds noise to the allocations. The diversified40 universe showcases a
+similar result, where month-old conviction is counterproductive due to the fact that
+frequent sector leadership rotations make prior signals unreliable. In general,
+consolidation is most valuable when signal persistence exceeds the lag delivered by
+the monthly rebalancing cycle, but harmful when the underlying distribution shifts
+faster than memory can update.
+
+\paragraph{Finding F6: Combining Both Mechanisms Does Not Guarantee Further
+Improvement.}
+\textbf{DUAL} applies both intra-period debate and cross-period memory under a fixed
+$K{=}3$ round action. Contrary to the agentic results of the preceding sections,
+where combining systems generally improves upon the lone systems, DUAL does not
+outperform the best single-mechanism systems in these universes. Its mean total
+return of 45.14\% falls 7.66pp below HARNESS+DEBATER and is marginally below
+HARNESS+MEMORY (45.91\%).
+
+This interference effect is largest in diversified40, the highest-dispersion universe,
+where DUAL returns 22.59\%, a full 20.81pp below HARNESS+DEBATER's 43.40\%. The effect
+is also large in balanced15, where DUAL is 10.57pp below HARNESS+DEBATER, and in
+volatile25, where it returns 62.25\%, 8.29pp below HARNESS+DEBATER's 70.54\%, while
+MaxDD also worsens ($-$22.29\% vs.\ $-$19.30\%). DUAL does not beat HARNESS+DEBATER in
+any universe, and it only beats HARNESS+MEMORY by more than 1pp in tech18 ($+$5.58pp)
+and mag7 ($+$5.07pp). These are two of the three universes where memory alone does the
+most damage (Finding~F5), so in these cases the debater seems to offset part of memory's
+anchoring instead of compounding it.
+
+In DUAL, the solver receives prior-period memory that anchors it to historical
+patterns before the debate begins. In noisy, high-dispersion markets, this creates
+the compounding of two large uncertainties: the memory anchor may be stale (per
+Finding~F5), and the debater must then work against both the anchor and the harness's
+conviction signals to produce a meaningful outcome. The result is a solver caught
+between opposite and contradicting pressures, producing less decisive and less
+efficient allocations than either system alone. In this way, this finding reinforces
+the case for adaptive governance that determines when and which mechanism to apply
+rather than using both blindly.
+
+\paragraph{Finding F7: ADAP Achieves Comparable or Slightly Better Performance at Lower
+Token Cost, with Domain-Specific Variance.} \textbf{ADAP} applies AutoGovern with
+outcome grounding to the DUAL pipeline. Averaged across three runs and six universes,
+ADAP achieves a mean total return of 47.69\% \sd{3.03}, comparable to or slightly above
+DUAL's 45.14\%, and a higher Sharpe ratio (1.66 vs.\ 1.58), while also reducing LLM
+calls by approximately 14\% (mean 139 vs.\ 162 calls per universe) and total tokens by
+approximately 26\% (286k vs.\ 386k). The 2.55pp return gap is within the noise level of
+Finding~F9, but the token savings are consistent, as ADAP uses fewer tokens than DUAL in
+all six universes. ADAP also earns a higher return and Sharpe ratio than DUAL in four of
+the six universes. Table~\ref{tab:tokens-finance} shows the full token comparison.
+
+\begin{table}[t]
+\centering
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lrrrrrrr}
+\toprule
+Universe & MEMORY & DEBATER & DUAL & REMO & AUTOGOV & ADAP & DEBATER+STOP \\
+\midrule
+tech18        & 101 & 228 & 351 & 313 & 313 & 251 & 193 \\
+mag7          & 71 & 142 & 246 & 227 & 224 & 166 & 120 \\
+balanced15    & 93 & 204 & 327 & 290 & 285 & 227 & 170 \\
+sp30          & 134 & 322 & 453 & 419 & 429 & 346 & 270 \\
+diversified40 & 161 & 396 & 532 & 517 & 515 & 416 & 336 \\
+volatile25    & 121 & 285 & 404 & 375 & 388 & 307 & 234 \\
+\midrule
+Mean total\,k & 114 & 263 & 386 & 357 & 359 & 286 & 220 \\
+Mean calls     & 53 & 130 & 162 & 151 & 151 & 139 & 119 \\
+\bottomrule
+\end{tabular}
+\caption{Total token consumption (prompt\,+\,completion, thousands) per universe and
+mean LLM calls per universe, averaged across the three runs. MEMORY and DEBATER denote
+HARNESS+MEMORY and HARNESS+DEBATER\@. QWEN, REACT, and HARNESS do not log tokens.}
+\label{tab:tokens-finance}
+\end{table}
+
+The most notable characteristic of the financial domain is its run-to-run variance.
+Every system except REACT, whose spread never exceeds 0.01pp, varies across the three
+runs, even though the runs only differ in the order the assets are listed. A small
+change in the prompt can alter a single allocation, and that difference then compounds
+over the 12-month horizon. Even identical prompts can return slightly different replies
+depending on the server's state (Finding~F9). Among the memory systems, ADAP has the
+smallest typical spread, with a median per-universe standard deviation of 3.19pp in
+total return, compared to 5.27pp for AUTOGOV, 5.96pp for DUAL, 7.69pp for
+HARNESS+MEMORY, and 9.21pp for REMO, although AUTOGOV has the smaller spread in the
+cross-universe average (1.18pp vs.\ 3.03pp). ADAP's variance is still regime-dependent,
+where mag7 is consistent across runs ($\sigma{=}2.91$pp) while volatile25 is not
+($\sigma{=}17.50$pp). In the memory systems, the sequence of stored vs.\ discarded
+lessons adds to this divergence, as different early memory states amplify into very
+different downstream allocations over the 12-month horizon. In high-dispersion markets
+this amplification is severe, while in low-dispersion markets like mag7, dominant
+signals are consistent enough that different memory states tend to converge to similar
+allocations for HARNESS+MEMORY and ADAP ($\sigma{=}1.58$ and 2.91pp), though not for
+DUAL, AUTOGOV, or REMO ($\sigma{=}6.08$, 5.25, and 10.50pp).
+
+The token efficiency advantage is also more modest than the 38\% reduction reported in
+the preceding sections (26\% vs.\ 38\%). Two factors explain this. First, the financial
+task stream is short (12 monthly periods with 11 rebalancing decisions), and the
+memory-freeze governor never froze, because the critic flagged new lessons in every
+month, which kept memory-update demand from dropping. Second, due to the fact that
+financial markets shift throughout the year, useful experiences continue to arrive
+throughout the full stream, keeping the governor's memory-update demand relatively high
+compared to benchmarks where useful signal saturates earlier. Instead, ADAP saves tokens
+because its debate skips the final review, while the convergence stop saves nothing, as
+it only fired at the final round. ADAP also consolidates memory less often, with 10
+Curator calls per universe vs.\ DUAL's 21, because nominated lessons wait for
+confirmation and then join the monthly reflection's Curator call. Its prompts are
+shorter too, as the solver only sees lessons that realized returns have confirmed.
+
+\paragraph{Finding F8: ReMo and AutoGovern Save Tokens, but Their Storage Rules Rarely
+Activate.} \textbf{REMO} and \textbf{AUTOGOV} match DUAL's performance (44.48\% and
+44.00\% vs.\ 45.14\%, with Sharpe ratios of 1.56 and 1.60 vs.\ 1.58) while using fewer
+tokens in all six universes. On average, they use about 7\% fewer tokens than DUAL (357k
+and 359k vs.\ 386k), ranging from 3\% fewer in diversified40 to 13\% fewer in
+balanced15. However, the critic almost never accepted a proposal in this domain. Across
+all systems, it accepted only 6, 2, and 3 proposals in the three runs, out of roughly
+1,050 critic reviews per run, so ReMo's admission rule let critic lessons into memory in
+only 4 of its 198 months, and AutoGovern's storage rule never did. AutoGovern's
+early-stop signal fired only twice in all three runs, and its memory freeze never
+triggered. Their memories were mostly filled by the monthly reflection on realized
+returns, and their token savings come from skipping the Curator call that would have
+stored the unadmitted lessons. ADAP improves on both in cost, using 17\% to 27\% fewer
+tokens than either in every universe (about 20\% on average), and it earns a higher
+Sharpe ratio in five of the six universes, although by margins within the noise level.
+
+\paragraph{Finding F9: ADAP's Token Savings Come Partly from Governing the Debate, and
+Its Memory Rarely Reaches the Solver.} \textbf{DEBATER+STOP} applies ADAP's stopping
+rules to the debater without any memory. In 2024, these rules never changed a decision.
+The critic never accepted or ended a debate before the final round, and every
+convergence stop came at the final round, so DEBATER+STOP followed the same decision
+path as HARNESS+DEBATER\@. The only difference is that HARNESS+DEBATER adds a final
+review, which cannot change the trade. The 16\% token saving of DEBATER+STOP over
+HARNESS+DEBATER therefore comes at no cost, and because both systems make their
+decisions the same way, the 4.91pp gap in mean return between the two (21.66pp in
+volatile25) is noise from the model server. We use this gap as the noise level
+throughout the results, so differences of about 5pp or less between systems should not
+be read as real. ADAP matches DEBATER+STOP (47.69\% vs.\ 47.89\%, with Sharpe ratios of
+1.66 vs.\ 1.67) while using 30\% more tokens (286k vs.\ 220k). Its solver also saw
+memory in only 45 of its 198 months, because the evidence gate only lets a lesson
+through after realized returns confirm it. Relative to HARNESS+DEBATER, memory without
+ADAP's evidence gate lowers mean return by 7.66pp in DUAL, 8.32pp in REMO, and 8.80pp in
+AUTOGOV, which are all somewhat more than the noise level, while ADAP's gap of 5.11pp is
+about equal to the noise level itself. In summary, ADAP's governance in 2024 cuts the
+cost of the dual system and keeps unverified memory away from the solver, but its memory
+does not yet add measurable value.
+
+\subsection{Discussion}
+
+The financial results both validate and extend the findings of the preceding sections.
+The core conclusion, that self-improvement should be governed by whether further
+improvement justifies its cost, receives strong support here. Unchecked fixed policies
+like DUAL can underperform their own individual components, while governed
+self-improvement like ADAP achieves comparable or slightly better outcomes than DUAL,
+REMO, and AUTOGOV at lower cost. In addition, the regime-dependence observed here
+extends the memory-saturation finding of the preceding sections to a market-character
+dimension. Memory updates lose value more rapidly in high-rotation universes and only
+hold their value in persistent-momentum universes, although this study tests just one
+12-month stream.
+
+The key finding specific to this financial domain is the interference effect
+(Finding~F6): combining debate and memory under a fixed policy actively hurts
+performance in environments where both mechanisms compound errors rather than correct
+them. This suggests that governance can provide value beyond token reduction. ADAP's
+evidence-gated memory keeps it within the noise level of the memory-free debater, while
+DUAL, REMO, and AUTOGOV fall further below it (Finding~F9). ADAP's own lead over these
+three systems (2.55 to 3.69pp), though, is also within that noise level. DEBATER+STOP
+gives a first answer to whether a variant that selectively disables one mechanism
+entirely, rather than merely throttling memory growth, would recover the full
+performance of the best individual component. With memory disabled, DEBATER+STOP matches
+ADAP, and its remaining gap to the debater is noise, as the two follow the same decision
+logic. An important open question is whether a variant that picks the best component for
+each regime can do better. Similarly, multi-year horizons would provide longer task
+streams, which could allow the memory-freeze governance to approach the efficiency gains
+observed on AppWorld if the critic eventually stops flagging new lessons. In 2024, it
+flagged new lessons in every month.
+
+\subsection{Improvements and Future Directions}
+
+Despite positive results in some categories, the ReMo system can still be improved. ReMo
+does cut down on tokens used compared to the full Dual Memory and Debater system, and
+ADAP matches or slightly outperforms DUAL\@. However, ADAP still trails the debater
+alone by about 5pp, which is roughly the noise level (Finding~F9), while using more
+tokens than the debater in every universe (286k vs.\ 263k on average). Therefore, the
+current governance does not yet make memory worth its cost relative to the best single
+component. The current system could be improved by stronger guidance algorithms that
+better direct this governance. Encouraging the adaptive system to identify the inherent
+characteristics of the portfolio universe it is operating in can enable the governance
+to make stronger, more confident decisions. For example, a regime-detection signal
+measuring rolling cross-sectional dispersion or volatility across the universe could
+allow the governor to automatically determine whether debate or memory is likely to add
+value before committing tokens to either. In high-dispersion universes, the governor
+would lean on debate; in persistent-trend universes, it would prioritize memory; and in
+low-dispersion concentrated universes, it could suppress both and let the harness
+operate alone. Additionally, the critic design can be improved to create more meaningful
+exchange between the solver. In our runs, the critic accepted almost no proposals, so
+the storage rules of ReMo and AutoGovern rarely activated. A stronger critic that
+reasons about factor exposures, concentration risk, and prior drawdown patterns rather
+than relying on internal signals alone would make each refinement cycle more efficient
+and powerful, reducing the number of tokens and LLM calls needed per degree of
+performance impact. Including a higher-level debate over portfolio-wide regime stance
+(risk-on vs.\ risk-off, sector tilts) before individual asset sizing may further reduce
+noise in concentrated universes, while preserving the correction benefit in
+high-dispersion ones.
+
+The current 12-month evaluation window is also a structural constraint on AutoGovern's
+efficiency, but it is not what kept the freeze from triggering. The freeze only needs
+three consecutive months where the critic marks no lesson as new, and the critic marked
+new lessons in every month. Extending the task stream to multiple years could close part
+of the gap between ADAP's 26\% token reduction observed here and the 38\% reported on
+AppWorld, but only if the critic eventually stops marking lessons as new. Together,
+these improvements point toward a system that does not apply self-improvement uniformly,
+but instead reads live market conditions and selectively activates the mechanisms most
+likely to add value, ultimately arriving at a stronger, more adaptive, and more
+token-efficient portfolio agent.
+
+\clearpage
+\appendix
+
+\section{Per-Universe Detailed Results}
+\label{app:per-universe}
+
+Tables~\ref{tab:app-tech18}--\ref{tab:app-volatile25} report full per-universe
+results for all ten systems. Every system reports mean \sd{std} across the three runs
+for total return and Sharpe ratio.
+
+\begin{table}[htbp]
+\centering
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lrrrrrrr}
+\toprule
+System & TotalRet\% & CAGR\% & AnnVol\% & Sharpe & Sortino & Calmar & MaxDD\% \\
+\midrule
+QWEN            & 36.40 \sd{2.14} & 36.56 & 21.35 & 1.57 \sd{0.06} & 1.53 & 2.21 & $-$16.55 \\
+REACT           & 37.13 \sd{0.00} & 37.30 & 21.90 & 1.56 \sd{0.00} & 1.50 & 2.15 & $-$17.35 \\
+HARNESS         & \textbf{49.05} \sd{8.38} & \textbf{49.29} & 27.73 & \textbf{1.58} \sd{0.19} & \textbf{1.56} & 2.33 & $-$21.55 \\
+\midrule
+HARNESS+MEMORY  & 38.76 \sd{6.16} & 38.94 & 26.02 & 1.39 \sd{0.17} & 1.36 & 1.96 & $-$19.97 \\
+HARNESS+DEBATER & 46.56 \sd{5.64} & 46.78 & 26.77 & 1.57 \sd{0.20} & \textbf{1.56} & \textbf{2.36} & $-$20.02 \\
+DUAL            & 44.34 \sd{0.38} & 44.55 & 27.45 & 1.48 \sd{0.05} & 1.48 & 2.20 & $-$20.55 \\
+\midrule
+REMO            & 40.39 \sd{5.47} & 40.59 & 27.53 & 1.38 \sd{0.18} & 1.34 & 1.90 & $-$21.50 \\
+AUTOGOV         & 40.39 \sd{5.47} & 40.59 & 27.53 & 1.38 \sd{0.18} & 1.34 & 1.90 & $-$21.50 \\
+ADAP            & 46.01 \sd{2.88} & 46.23 & 27.33 & 1.53 \sd{0.05} & 1.49 & 2.31 & $-$20.03 \\
+DEBATER+STOP    & 45.89 \sd{2.69} & 46.12 & 27.15 & 1.53 \sd{0.05} & 1.49 & 2.32 & $-$19.86 \\
+\bottomrule
+\end{tabular}
+\caption{tech18 universe results, mean \sd{std across 3 runs}. Best per column in bold.}
+\label{tab:app-tech18}
+\end{table}
+
+\begin{table}[htbp]
+\centering
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lrrrrrrr}
+\toprule
+System & TotalRet\% & CAGR\% & AnnVol\% & Sharpe & Sortino & Calmar & MaxDD\% \\
+\midrule
+QWEN            & 49.24 \sd{7.18} & 49.48 & 20.01 & 2.10 \sd{0.13} & 2.11 & 3.35 & $-$14.74 \\
+REACT           & 64.37 \sd{0.01} & 64.70 & 24.27 & \textbf{2.18} \sd{0.00} & 2.21 & 3.64 & $-$17.77 \\
+HARNESS         & \textbf{73.76} \sd{1.42} & \textbf{74.14} & 27.46 & 2.16 \sd{0.10} & \textbf{2.32} & 4.10 & $-$18.16 \\
+\midrule
+HARNESS+MEMORY  & 65.12 \sd{1.58} & 65.46 & 27.70 & 1.96 \sd{0.07} & 2.11 & 3.58 & $-$18.31 \\
+HARNESS+DEBATER & 72.17 \sd{5.86} & 72.55 & 27.87 & 2.09 \sd{0.10} & 2.26 & \textbf{4.33} & $-$16.76 \\
+DUAL            & 70.19 \sd{6.08} & 70.55 & 27.26 & 2.09 \sd{0.11} & 2.29 & 4.30 & $-$16.43 \\
+\midrule
+REMO            & 58.66 \sd{10.50} & 58.96 & 26.63 & 1.87 \sd{0.18} & 1.96 & 3.23 & $-$18.21 \\
+AUTOGOV         & 55.63 \sd{5.25} & 55.91 & 26.34 & 1.82 \sd{0.10} & 1.89 & 3.11 & $-$17.98 \\
+ADAP            & 64.68 \sd{2.91} & 65.01 & 27.67 & 1.95 \sd{0.02} & 2.11 & 3.84 & $-$16.97 \\
+DEBATER+STOP    & 65.78 \sd{1.35} & 66.12 & 27.59 & 1.98 \sd{0.02} & 2.17 & 3.87 & $-$17.25 \\
+\bottomrule
+\end{tabular}
+\caption{mag7 universe results, mean \sd{std across 3 runs}. Best per column in bold.}
+\label{tab:app-mag7}
+\end{table}
+
+\begin{table}[htbp]
+\centering
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lrrrrrrr}
+\toprule
+System & TotalRet\% & CAGR\% & AnnVol\% & Sharpe & Sortino & Calmar & MaxDD\% \\
+\midrule
+QWEN            & 33.51 \sd{0.93} & 33.67 & 12.07 & 2.47 \sd{0.09} & 2.33 & 3.97 & $-$8.52 \\
+REACT           & 34.78 \sd{0.00} & 34.94 & 11.38 & \textbf{2.69} \sd{0.00} & \textbf{2.56} & \textbf{4.76} & $-$7.34 \\
+HARNESS         & \textbf{44.42} \sd{3.43} & \textbf{44.64} & 20.18 & 1.95 \sd{0.25} & 2.00 & 3.34 & $-$13.52 \\
+\midrule
+HARNESS+MEMORY  & 38.37 \sd{4.57} & 38.56 & 17.92 & 1.91 \sd{0.21} & 1.94 & 2.92 & $-$13.46 \\
+HARNESS+DEBATER & 43.47 \sd{3.93} & 43.68 & 22.33 & 1.75 \sd{0.24} & 1.75 & 3.01 & $-$14.60 \\
+DUAL            & 32.90 \sd{5.40} & 33.05 & 18.86 & 1.60 \sd{0.11} & 1.61 & 2.75 & $-$12.04 \\
+\midrule
+REMO            & 39.62 \sd{2.38} & 39.81 & 22.18 & 1.62 \sd{0.03} & 1.65 & 2.77 & $-$14.46 \\
+AUTOGOV         & 34.38 \sd{2.26} & 34.54 & 19.35 & 1.63 \sd{0.09} & 1.68 & 2.38 & $-$14.50 \\
+ADAP            & 38.16 \sd{1.15} & 38.33 & 20.52 & 1.69 \sd{0.04} & 1.73 & 2.70 & $-$14.17 \\
+DEBATER+STOP    & 41.38 \sd{1.80} & 41.57 & 21.88 & 1.70 \sd{0.01} & 1.71 & 2.76 & $-$15.04 \\
+\bottomrule
+\end{tabular}
+\caption{balanced15 universe results, mean \sd{std across 3 runs}. Best per column in bold.}
+\label{tab:app-balanced15}
+\end{table}
+
+\begin{table}[htbp]
+\centering
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lrrrrrrr}
+\toprule
+System & TotalRet\% & CAGR\% & AnnVol\% & Sharpe & Sortino & Calmar & MaxDD\% \\
+\midrule
+QWEN            & 32.66 \sd{0.90} & 32.81 & 14.91 & 1.98 \sd{0.08} & \textbf{1.87} & 3.09 & $-$10.65 \\
+REACT           & 33.88 \sd{0.00} & 34.03 & 15.19 & \textbf{2.01} \sd{0.00} & 1.86 & \textbf{3.14} & $-$10.85 \\
+HARNESS         & 38.28 \sd{7.44} & 38.46 & 24.10 & 1.48 \sd{0.28} & 1.43 & 2.22 & $-$17.81 \\
+\midrule
+HARNESS+MEMORY  & 37.74 \sd{13.92} & 37.92 & 21.93 & 1.54 \sd{0.22} & 1.49 & 2.28 & $-$16.37 \\
+HARNESS+DEBATER & 40.66 \sd{3.84} & 40.84 & 23.89 & 1.55 \sd{0.12} & 1.52 & 2.31 & $-$17.64 \\
+DUAL            & 38.61 \sd{13.10} & 38.78 & 24.06 & 1.45 \sd{0.33} & 1.47 & 2.33 & $-$16.94 \\
+\midrule
+REMO            & 36.23 \sd{16.67} & 36.40 & 24.24 & 1.38 \sd{0.51} & 1.39 & 2.11 & $-$17.52 \\
+AUTOGOV         & 38.95 \sd{8.07} & 39.14 & 22.13 & 1.59 \sd{0.19} & 1.60 & 2.44 & $-$16.26 \\
+ADAP            & \textbf{47.29} \sd{3.46} & \textbf{47.52} & 23.49 & 1.78 \sd{0.21} & 1.78 & 3.07 & $-$15.77 \\
+DEBATER+STOP    & 43.93 \sd{3.90} & 44.14 & 23.59 & 1.67 \sd{0.18} & 1.63 & 2.64 & $-$16.83 \\
+\bottomrule
+\end{tabular}
+\caption{sp30 universe results, mean \sd{std across 3 runs}. Best per column in bold.}
+\label{tab:app-sp30}
+\end{table}
+
+\begin{table}[htbp]
+\centering
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lrrrrrrr}
+\toprule
+System & TotalRet\% & CAGR\% & AnnVol\% & Sharpe & Sortino & Calmar & MaxDD\% \\
+\midrule
+QWEN            & 24.64 \sd{1.02} & 24.75 & 11.78 & 1.94 \sd{0.08} & \textbf{1.86} & \textbf{3.13} & $-$7.96 \\
+REACT           & 27.01 \sd{0.00} & 27.13 & 12.74 & \textbf{1.95} \sd{0.00} & \textbf{1.86} & 3.05 & $-$8.89 \\
+HARNESS         & 37.12 \sd{2.30} & 37.29 & 21.62 & 1.58 \sd{0.12} & 1.52 & 2.37 & $-$16.00 \\
+\midrule
+HARNESS+MEMORY  & 28.25 \sd{9.21} & 28.37 & 20.33 & 1.32 \sd{0.33} & 1.31 & 1.82 & $-$15.53 \\
+HARNESS+DEBATER & \textbf{43.40} \sd{1.29} & \textbf{43.60} & 24.51 & 1.60 \sd{0.05} & 1.60 & 2.53 & $-$17.21 \\
+DUAL            & 22.59 \sd{5.84} & 22.68 & 22.44 & 1.04 \sd{0.31} & 1.01 & 1.33 & $-$17.63 \\
+\midrule
+REMO            & 37.10 \sd{7.92} & 37.27 & 24.33 & 1.42 \sd{0.18} & 1.45 & 2.13 & $-$17.67 \\
+AUTOGOV         & 39.88 \sd{5.28} & 40.07 & 25.20 & 1.46 \sd{0.15} & 1.49 & 2.23 & $-$18.21 \\
+ADAP            & 28.87 \sd{4.94} & 29.00 & 24.25 & 1.17 \sd{0.18} & 1.14 & 1.60 & $-$18.08 \\
+DEBATER+STOP    & 41.46 \sd{11.84} & 41.66 & 24.09 & 1.55 \sd{0.32} & 1.58 & 2.63 & $-$16.31 \\
+\bottomrule
+\end{tabular}
+\caption{diversified40 universe results, mean \sd{std across 3 runs}. Best per column in bold.}
+\label{tab:app-diversified40}
+\end{table}
+
+\begin{table}[htbp]
+\centering
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lrrrrrrr}
+\toprule
+System & TotalRet\% & CAGR\% & AnnVol\% & Sharpe & Sortino & Calmar & MaxDD\% \\
+\midrule
+QWEN            & 29.84 \sd{7.37} & 29.97 & 21.09 & 1.35 \sd{0.28} & 1.30 & 1.85 & $-$16.22 \\
+REACT           & 35.71 \sd{0.00} & 35.87 & 21.52 & 1.53 \sd{0.00} & 1.47 & 2.20 & $-$16.28 \\
+HARNESS         & 66.01 \sd{8.71} & 66.35 & 27.16 & 2.01 \sd{0.19} & 2.03 & 3.35 & $-$20.03 \\
+\midrule
+HARNESS+MEMORY  & 67.20 \sd{14.86} & 67.54 & 27.09 & \textbf{2.03} \sd{0.26} & 2.15 & 3.41 & $-$20.07 \\
+HARNESS+DEBATER & \textbf{70.54} \sd{5.79} & \textbf{70.90} & 28.64 & 2.02 \sd{0.12} & \textbf{2.16} & \textbf{3.78} & $-$19.30 \\
+DUAL            & 62.25 \sd{13.20} & 62.56 & 28.72 & 1.83 \sd{0.25} & 1.89 & 2.87 & $-$22.29 \\
+\midrule
+REMO            & 54.85 \sd{11.76} & 55.12 & 27.57 & 1.72 \sd{0.25} & 1.77 & 2.63 & $-$21.56 \\
+AUTOGOV         & 54.74 \sd{3.91} & 55.02 & 27.37 & 1.74 \sd{0.08} & 1.72 & 2.60 & $-$21.52 \\
+ADAP            & 61.14 \sd{17.50} & 61.44 & 28.29 & 1.82 \sd{0.36} & 1.89 & 3.11 & $-$20.58 \\
+DEBATER+STOP    & 48.88 \sd{14.99} & 49.12 & 27.17 & 1.59 \sd{0.38} & 1.61 & 2.65 & $-$19.88 \\
+\bottomrule
+\end{tabular}
+\caption{volatile25 universe results, mean \sd{std across 3 runs}. Best per column in bold.}
+\label{tab:app-volatile25}
+\end{table}
+
+\end{document}

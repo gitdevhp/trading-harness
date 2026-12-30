@@ -41,6 +41,10 @@
 #                       REMO (faithful ReMo Alg. 1), AUTOGOV (faithful AutoGovern Alg. 2;
 #                       ADAP = AUTOGOV + outcome grounding) and DEBATER+STOP (ADAP's stops
 #                       without memory).
+#   PREFIX_CACHING=on   on (default): vLLM's prefix caching, as campaign_2024 ran. off: serve with
+#                       --no-enable-prefix-caching, which the Stage 1 pilot showed makes a rerun bit-identical
+#                       (stage1_2024/determinism). Recorded in RUN_CONFIG, so a RUN_DIR cannot mix the two;
+#                       use a new OUT_ROOT (e.g. campaign_2024_nocache) for a deterministic replicate.
 #   RUN_LABEL=run1      output subdirectory; use run2 / run3 for replicates (FULL=1).
 #   LABEL_SEED=0        0 (default): each universe's canonical ticker order. N > 0: a fixed
 #                       shuffle of every universe's tickers (ace_harness/universes.py), i.e. the
@@ -99,6 +103,8 @@ START_DATE="${START_DATE:-2024-01-01}"
 END_DATE="${END_DATE:-2024-12-31}"
 MAX_TOKENS=800
 RISK_TUNER="${RISK_TUNER:-off}"
+PREFIX_CACHING="${PREFIX_CACHING:-on}"   # on: vLLM's default (as campaign_2024 ran); off: deterministic serving
+[[ "$PREFIX_CACHING" == "on" || "$PREFIX_CACHING" == "off" ]] || { echo "PREFIX_CACHING must be on or off" >&2; exit 1; }
 REUSE_DEBATER="${REUSE_DEBATER:-0}"
 FULL="${FULL:-0}"
 EXTRAS="${EXTRAS:-0}"
@@ -131,6 +137,7 @@ export RISK_TUNER
 COMMIT="$(git rev-parse HEAD)"
 RUN_CONFIG="start=${START_DATE} end=${END_DATE} model=${MODEL} max_tokens=${MAX_TOKENS} capital=${INITIAL_CAPITAL} rebalance_days=${REBALANCE_DAYS} commit=${COMMIT}"
 [[ "$LABEL_SEED" != "0" ]] && RUN_CONFIG+=" label_seed=${LABEL_SEED}"  # seed 0 keeps earlier RUN_CONFIGs valid
+[[ "$PREFIX_CACHING" == "off" ]] && RUN_CONFIG+=" prefix_caching=off"  # "on" keeps earlier RUN_CONFIGs valid
 if [[ -f "${RUN_DIR}/RUN_CONFIG" && "$(cat "${RUN_DIR}/RUN_CONFIG")" != "$RUN_CONFIG" ]]; then
     echo "ERROR: ${RUN_DIR} was started with '$(cat "${RUN_DIR}/RUN_CONFIG")', not '${RUN_CONFIG}';" \
          "use a new OUT_ROOT/RUN_LABEL" >&2
@@ -256,7 +263,7 @@ run_cell() {
 
 echo "=========================================="
 echo "RUN 1 REFRESH  (${RUN_LABEL})"
-echo "Model: ${MODEL}  temperature 0.0  |  RiskTuner: ${RISK_TUNER}  |  FULL=${FULL}  EXTRAS=${EXTRAS}"
+echo "Model: ${MODEL}  temperature 0.0  |  RiskTuner: ${RISK_TUNER}  |  FULL=${FULL}  EXTRAS=${EXTRAS}  |  prefix caching: ${PREFIX_CACHING}"
 echo "Period: ${START_DATE} -> ${END_DATE}  |  Output: ${RUN_DIR}  |  Prices: ${ACE_PRICE_CACHE}"
 echo "Cells (${#CELLS[@]}): ${CELLS[*]}"
 echo "Asset order: $([[ "$LABEL_SEED" == "0" ]] && echo canonical || echo "shuffled, LABEL_SEED=${LABEL_SEED}")" \
@@ -297,10 +304,23 @@ wait_for_free_gpu() {
         sleep 15
     done
 }
+# PREFIX_CACHING=off: the flag the Stage 1 pilot verified (stage1_2024/determinism: bit-identical reruns);
+# the job stops if the installed vLLM does not list it.
+CACHE_ARGS=()
+if [[ "$PREFIX_CACHING" == "off" ]]; then
+    VLLM_HELP="$( { vllm serve --help=all 2>&1 || true; vllm serve --help 2>&1 || true; } )"
+    if grep -qE -- '(^|[^-[:alnum:]])--no-enable-prefix-caching([^-[:alnum:]]|$)' <<< "$VLLM_HELP"; then
+        CACHE_ARGS=(--no-enable-prefix-caching)
+        echo "Prefix caching: off (--no-enable-prefix-caching)"
+    else
+        echo "ERROR: PREFIX_CACHING=off, but 'vllm serve --help' does not list --no-enable-prefix-caching" >&2
+        exit 1
+    fi
+fi
 start_vllm() {  # 0 = serving; 1 = died or timed out
     vllm serve "$MODEL" --host 127.0.0.1 --port "$VLLM_PORT" --tensor-parallel-size 1 \
         --max-model-len 32768 --gpu-memory-utilization 0.90 --enable-chunked-prefill \
-        --enable-auto-tool-choice --tool-call-parser hermes &
+        --enable-auto-tool-choice --tool-call-parser hermes ${CACHE_ARGS[@]+"${CACHE_ARGS[@]}"} &
     VLLM_PID=$!
     local start_t
     start_t=$(date +%s)
