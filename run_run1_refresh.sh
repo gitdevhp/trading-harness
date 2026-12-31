@@ -304,6 +304,26 @@ if [[ -n "$(git status --porcelain --untracked-files=no --ignore-submodules=all)
 fi
 get_tickers() { "$PYTHON" -m ace_harness.universes "$1" --seed "$LABEL_SEED"; }
 
+# PREFIX_CACHING=off: the flag the Stage 1 pilot verified (stage1_2024/determinism: bit-identical reruns);
+# the job stops if the installed vLLM does not list it, before anything is written to RUN_DIR.
+CACHE_ARGS=()
+if [[ "$PREFIX_CACHING" == "off" ]]; then
+    if [[ "$DRY_RUN" == "1" ]] && ! command -v vllm >/dev/null 2>&1; then
+        CACHE_ARGS=(--no-enable-prefix-caching)
+        echo "vllm is not on PATH (dry run): the job reads the flag from 'vllm serve --help';" \
+             "printing --no-enable-prefix-caching as a stand-in"
+    else
+        VLLM_HELP="$( { vllm serve --help=all 2>&1 || true; vllm serve --help 2>&1 || true; } )"
+        if grep -qE -- '(^|[^-[:alnum:]])--no-enable-prefix-caching([^-[:alnum:]]|$)' <<< "$VLLM_HELP"; then
+            CACHE_ARGS=(--no-enable-prefix-caching)
+            echo "Prefix caching: off (--no-enable-prefix-caching)"
+        else
+            echo "ERROR: PREFIX_CACHING=off, but 'vllm serve --help' does not list --no-enable-prefix-caching" >&2
+            exit 1
+        fi
+    fi
+fi
+
 # ── Writes (after every check) ───────────────────────────────────────────────
 if [[ "$DRY_RUN" == "0" ]]; then
     mkdir -p "$RUN_DIR"
@@ -437,25 +457,6 @@ if [[ -d "${HF_HOME}/hub/models--${MODEL//\//--}/snapshots" ]]; then
     echo "Model: cached snapshot, HF_HUB_OFFLINE=1"
 else
     echo "WARNING: ${MODEL} is not in ${HF_HOME}; vLLM will download it from the Hugging Face Hub"
-fi
-# PREFIX_CACHING=off: the flag the Stage 1 pilot verified (stage1_2024/determinism: bit-identical reruns);
-# the job stops if the installed vLLM does not list it.
-CACHE_ARGS=()
-if [[ "$PREFIX_CACHING" == "off" ]]; then
-    if [[ "$DRY_RUN" == "1" ]] && ! command -v vllm >/dev/null 2>&1; then
-        CACHE_ARGS=(--no-enable-prefix-caching)
-        echo "vllm is not on PATH (dry run): the job reads the flag from 'vllm serve --help';" \
-             "printing --no-enable-prefix-caching as a stand-in"
-    else
-        VLLM_HELP="$( { vllm serve --help=all 2>&1 || true; vllm serve --help 2>&1 || true; } )"
-        if grep -qE -- '(^|[^-[:alnum:]])--no-enable-prefix-caching([^-[:alnum:]]|$)' <<< "$VLLM_HELP"; then
-            CACHE_ARGS=(--no-enable-prefix-caching)
-            echo "Prefix caching: off (--no-enable-prefix-caching)"
-        else
-            echo "ERROR: PREFIX_CACHING=off, but 'vllm serve --help' does not list --no-enable-prefix-caching" >&2
-            exit 1
-        fi
-    fi
 fi
 VLLM_LOG=""   # calibrated-critic jobs keep vLLM's output to check its prefix-caching setting
 if (( HAS_CAL )); then VLLM_LOG="${RUN_DIR}/vllm_${JOB_ID}.log"; fi

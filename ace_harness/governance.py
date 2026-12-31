@@ -97,9 +97,10 @@ PRESETS = {
     # AutoGovern (the peer's Algorithm 2) for the critic's lessons: critic g_ref
     # stop; critic lessons consolidated iff admitted AND g_sto AND not frozen;
     # sliding-window freeze with probes; every attempt reviewed; all memory shown.
-    # The Reflector's lessons are consolidated in every month after the first that
-    # is not frozen, outside admission and g_sto (block B). Freeze demand ('gsto') counts the
-    # store flag of every parsed review, rejected rounds included (block G).
+    # The Reflector's lessons are consolidated in every month after the first whose
+    # mode is not frozen, including probe months that stay frozen, outside admission and
+    # g_sto (block B); the peer consolidates nothing while frozen. Freeze demand ('gsto')
+    # counts the store flag of every parsed review, rejected rounds included (block G).
     # 'v2' = this + outcome grounding.
     "autogov": dict(storage_mode="admitted_gsto", exposure_mode="all", skip_terminal_review=False,
                     convergence_eps_pp=0.0),
@@ -108,7 +109,9 @@ PRESETS = {
 # with the peer's MemoryCheck/Probe demand (Appendix "Additional Implementation
 # Details"): only admitted tasks enter the window, d = g_sto OR cites(rho, M),
 # and a probe reopens only if the probe task is admitted AND g_sto. A separate
-# entry, so every existing preset's config_hash is unchanged.
+# entry, so every existing preset's config_hash is unchanged. Block B is the
+# autogov preset's: a probe month runs the Reflector + Curator slow loop even when
+# the probe does not reopen memory.
 PRESETS["autogov_cal"] = dict(PRESETS["autogov"], demand_signal="admitted")
 
 

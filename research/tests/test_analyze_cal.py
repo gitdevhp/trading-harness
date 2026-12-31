@@ -20,6 +20,7 @@ UNIVERSES = {"mag7": 7, "tech18": 11}   # universe -> synthetic price seed
 RUN_CONFIG = ("start=2024-01-02 end=2024-12-31 model=Qwen/Qwen2.5-32B-Instruct-AWQ max_tokens=800 capital=1000000 "
               "rebalance_days=20 commit=0000000")
 TAU = 7
+TAU_GIT_SHA = "0" * 40   # cal_util.valid_tau_record's git_sha
 
 
 def _set_manifest(path, **updates):
@@ -52,7 +53,8 @@ def build_campaign(root, tau_file, systems=SYSTEMS, prefix_off=True):
                 with with_real_chat(chat), contextlib.redirect_stdout(io.StringIO()):
                     path = run_monthly.run_system(system, ["A", "B", "C", "D", "E"], "2024-01-02", "2024-12-31", out,
                                                   adaptive_risk=False, **kw)
-                _set_manifest(accounting.sidecar_paths(path)["manifest"], git_dirty=False)
+                # a clean cluster checkout: the calibration (cal_util's tau git_sha) and the arms on one commit
+                _set_manifest(accounting.sidecar_paths(path)["manifest"], git_dirty=False, git_sha=TAU_GIT_SHA)
     finally:
         run_monthly.build_universe = saved
 
@@ -167,6 +169,7 @@ def test_numbers_match_the_logs():
         ig = res["integrity"]
         assert ig["ok"] and ig["data_hash_equal"] and ig["governance_hash_head"] and ig["one_tau_file"]
         assert ig["one_template"] and ig["template_matches_checkout"] and ig["prefix_caching_off"] and ig["git_clean"]
+        assert ig["registered_code_matches_tau"]
         assert ig["data_hash_equal_reference"] is None and not ig["fail"], ig
         md, js = A.write(res, os.path.join(tmp, "out", "cal_analysis.md"))
         with open(md) as f:
@@ -185,6 +188,13 @@ def test_numbers_match_the_logs():
                 critic=dict(_cell_files(r, "tech18", "remo_cal")["manifest"]["critic"], tau_file_sha256="0" * 64))),
             ("git_clean", lambda r: _set_manifest(_cell_files(r, "mag7", "remo")["manifest_path"], git_dirty=True)),
             ("prefix_caching_off", lambda r: open(os.path.join(r, "run1", "RUN_CONFIG"), "w").write(RUN_CONFIG + "\n")),
+            # a cal cell on a commit unknown here, and one without the tau's git sha
+            ("registered_code_matches_tau", lambda r: _set_manifest(
+                _cell_files(r, "mag7", "autogov_cal")["manifest_path"], git_sha="1" * 40)),
+            ("registered_code_matches_tau", lambda r: _set_manifest(
+                _cell_files(r, "tech18", "remo_cal")["manifest_path"],
+                critic={k: v for k, v in _cell_files(r, "tech18", "remo_cal")["manifest"]["critic"].items()
+                        if k != "tau_git_sha"})),
         ]
         for i, (flag, tamper) in enumerate(tampers):
             copy = os.path.join(tmp, f"tampered{i}")
@@ -192,6 +202,21 @@ def test_numbers_match_the_logs():
             tamper(copy)
             ig = A.analyze(copy)["integrity"]
             assert ig[flag] is False and not ig["ok"] and ig["fail"], (flag, ig)
+        # registered_code_diff on real commits of this checkout (skipped where they are not in its history):
+        # 2f11b92 -> 8360f64 changed only the paper and the run script; 8360f64 -> 89c4438 added critic_cal.py
+        from ace_harness import critic_cal
+        if A.registered_code_diff("2f11b92", "8360f64", critic_cal.REGISTERED_CODE_PATHS) is not None:
+            assert A.registered_code_diff("2f11b92", "8360f64", critic_cal.REGISTERED_CODE_PATHS) == 0
+            if A.registered_code_diff("8360f64", "89c4438", critic_cal.REGISTERED_CODE_PATHS) is not None:
+                assert A.registered_code_diff("8360f64", "89c4438", critic_cal.REGISTERED_CODE_PATHS) == 1
+        assert A.registered_code_diff("1" * 40, "8360f64", critic_cal.REGISTERED_CODE_PATHS) is None
+        # stayed-frozen probes are counted from governance.mode / transition / n_new_bullets
+        stayed = [r["governance"] for uni in UNIVERSES for r in _cell_files(root, uni, "autogov_cal")["decisions"]
+                  if r["governance"].get("mode") == "probe" and r["governance"].get("transition") == "stayed_frozen"]
+        got = res["systems"]["autogov_cal"]
+        assert got["stayed_frozen_probe_months"] == len(stayed)
+        assert got["stayed_frozen_probe_new_bullets"] == sum(g["n_new_bullets"] for g in stayed)
+        assert "the only pure critic contrast" in text and "not a pure critic effect" in text
     print("[analyze_cal] per-system rates, freeze / slow-loop counts, tokens by role, MC1/MC2, paired contrasts "
           "(saving, role split, return diff, sign-flip p, first divergence) and integrity flags match the logs")
 

@@ -382,8 +382,10 @@ def test_prior_block_and_task_context():
     p2 = dict(p1, **{b: 15.0, a: 25.0})
     h = ConvictionHarness(u)
     dev_b = {"asset": b, "direction": "overweight", "metric": "6M-Mom", "value": "-8.00%"}
+    dev_bad = {"asset": a, "direction": "overweight", "metric": "momentum score", "value": "0.31"}
     replies = [_reply(deviation=dev_b), "garbage", _reply(deviation=None), _reply(deviation=dev_b),
-               _reply(deviation=None), _reply(), _reply(), _reply()]
+               _reply(deviation=None), _reply(), _reply(deviation=dev_bad), _reply(), _reply(deviation="none"),
+               _reply(), _reply(), _reply()]
     with _patched_chat(ScriptChat(replies)) as chat:
         try:
             critic.intra_task_review(date, screener, "status", p1, round_num=1)
@@ -413,6 +415,26 @@ def test_prior_block_and_task_context():
         critic.intra_task_review("2024-07-01", screener, "status", p1, round_num=2)
         assert chat.requests[-1]["messages"][1]["content"].endswith(
             "\n\nPrevious round (1): you named no deviation.")
+        # a named deviation that fails the evidence rule (metric not a screener field): its feedback still
+        # goes to the Solver, so the next round must not say "you named no deviation"
+        critic.begin_task("2024-07-01", _state(u))
+        rb = critic.intra_task_review("2024-07-01", screener, "status", p1, round_num=1)
+        assert rb["parse_ok"] and rb["rubric"]["deviation"] is None and not rb["rubric"]["evidence_rule_ok"]
+        assert rb["rubric"]["deviation_raw"] == dev_bad and rb["feedback"] and rb["direction"] == "well_calibrated"
+        critic.intra_task_review("2024-07-01", screener, "status", p1, round_num=2)
+        assert chat.requests[-1]["messages"][1]["content"].endswith(
+            "\n\n" + cc.USER_TEMPLATES["prior_invalid"].format(r=1)), chat.requests[-1]["messages"][1]["content"][-300:]
+        assert "your feedback was passed to the Solver as written" in cc.USER_TEMPLATES["prior_invalid"]
+        # "deviation": "none" names no deviation
+        critic.begin_task("2024-07-01", _state(u))
+        critic.intra_task_review("2024-07-01", screener, "status", p1, round_num=1)
+        critic.intra_task_review("2024-07-01", screener, "status", p1, round_num=2)
+        assert chat.requests[-1]["messages"][1]["content"].endswith(
+            "\n\nPrevious round (1): you named no deviation.")
+        for raw, named in ((None, False), (False, False), ("", False), (" None ", False), ("null", False),
+                           ({}, False), ({"asset": "", "metric": None}, False), ([], False),
+                           ({"asset": "ASSET_A"}, True), ("cut ASSET_A", True), (dev_bad, True), (True, True)):
+            assert cc.deviation_named(raw) is named, (raw, named)
 
         # wrong date, sizing context, too many rounds
         for kwargs, exc in (({"current_date": "2024-08-01"}, RuntimeError), ({"n_universe_stocks": 5}, ValueError),
@@ -467,8 +489,8 @@ def test_prior_block_and_task_context():
         raise AssertionError("a tuned harness must be refused at review time")
     except ValueError:
         pass
-    print("[critic_cal] prior block only from round 2 (right asset and change, unparsed and no-deviation "
-          "variants); begin_task resets it and is required; with_task_context wires it")
+    print("[critic_cal] prior block only from round 2 (right asset and change, unparsed, invalid-deviation and "
+          "no-deviation variants); begin_task resets it and is required; with_task_context wires it")
 
 
 # --- 6. prompt invariants -------------------------------------------------------------
@@ -610,6 +632,9 @@ def test_load_tau_refusals_and_cli():
             assert cc.load_tau(path)["tau"] == tau
 
         D = cal_util.DROP
+        valid = cal_util.valid_tau_record(7)
+        inputs, cells, by_sysdir = valid["inputs"], valid["inputs"]["cells"], valid["by_sysdir"]
+        assert len(cells) == 54 and [c["cell"] for c in cells] == cc.registered_cells()
         bad_cases = [({k: D}, "missing keys") for k in cc.REQUIRED_TAU_KEYS] + [
             ({"status": "failed"}, "status"),
             ({"tau": 14}, "tau must be"), ({"tau": -1}, "tau must be"), ({"tau": True}, "tau must be"),
@@ -636,6 +661,21 @@ def test_load_tau_refusals_and_cli():
             ({"prereg": dict(cal_util.VALID_PREREG, head_contains_tag=False)}, "git push origin autogov-cal-prereg"),
             ({"prereg": dict(cal_util.VALID_PREREG, doc_unchanged=False)}, "git diff autogov-cal-prereg"),
             ({"prereg": {}}, "prereg.tag"),
+            ({"prereg": dict(cal_util.VALID_PREREG, doc_template_sha_matches=False)}, "template_sha256 line"),
+            ({"prereg": dict(cal_util.VALID_PREREG, code_unchanged_since_tag=False)}, "registered code changed"),
+            ({"prereg": {k: v for k, v in cal_util.VALID_PREREG.items() if k != "code_unchanged_since_tag"}},
+             "git tag -f -a autogov-cal-prereg"),
+            # the registered calibration set: runs 1-3 x six universes x debater/debater_stop/adap, nothing else
+            ({"inputs": dict(inputs, cells=cells[:-3])}, "3 missing"),
+            ({"inputs": dict(inputs, cells=[c for c in cells if c["run"] != "run3"])}, "18 missing"),
+            ({"inputs": dict(inputs, cells=[c for c in cells if c["universe"] != "volatile25"])},
+             "no UNIVERSES or LABEL_SEEDS override"),
+            ({"inputs": dict(inputs, cells=cells + [dict(cells[0], run="run4")])}, "not registered"),
+            ({"inputs": dict(inputs, cells=cells + [cells[0]])}, "listed twice"),
+            ({"inputs": dict(inputs, cells=None)}, "not a list"), ({"inputs": None}, "not a list"),
+            ({"by_sysdir": {k: v for k, v in by_sysdir.items() if k != "adap"}}, "by_sysdir"),
+            ({"by_sysdir": dict(by_sysdir, adap=dict(by_sysdir["adap"], n=0))}, "by_sysdir"),
+            ({"by_sysdir": dict(by_sysdir, adap=dict(by_sysdir["adap"], n=152))}, "by_sysdir"),
         ]
         for overrides, needle in bad_cases:
             cal_util.write_tau_file(path, overrides.pop("tau", 7), **overrides)

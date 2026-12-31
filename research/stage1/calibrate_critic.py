@@ -78,6 +78,7 @@ from research.stage1 import asset_order as AO
 from research.stage1 import shadows as SH
 
 SELECT_SYSDIRS = ("debater", "debater_stop", "adap")
+assert SELECT_SYSDIRS == CC.CALIBRATION_SYSDIRS   # load_tau checks the cells against the registered set
 CAMPAIGN_MAX_TOKENS = 800
 HARNESS_REPLAY_TOL_PP = 1e-6
 EXIT_OK, EXIT_ERROR, EXIT_PARSE_FAILED, EXIT_INCOMPLETE = 0, 1, 3, 4
@@ -140,13 +141,17 @@ def git_state(repo=None):
 
 def prereg_state(repo=None):
     """The registration as git sees it: the tag exists (tag, tag_commit), HEAD
-    contains it, the prereg doc is in the tagged commit (doc_at_tag), and the
-    doc is unchanged between the tag, HEAD and the working tree (doc_unchanged)."""
+    contains it, the prereg doc is in the tagged commit (doc_at_tag), the doc is
+    unchanged between the tag, HEAD and the working tree (doc_unchanged), the
+    doc's template_sha256 line at the tag is this code's template_sha256()
+    (doc_template_sha_matches), and every critic_cal.REGISTERED_CODE_PATHS file
+    is unchanged between the tag, HEAD and the working tree (code_unchanged_since_tag)."""
     repo = repo or C.REPO_ROOT
     doc = CC.PREREG_DOC
     tag_commit = _git("rev-parse", "-q", "--verify", f"refs/tags/{CC.PREREG_TAG}^{{commit}}", repo=repo) or None
     out = {"tag": CC.PREREG_TAG if tag_commit else None, "tag_commit": tag_commit, "head_contains_tag": False,
-           "doc_at_tag": False, "doc_unchanged": False}
+           "doc_at_tag": False, "doc_unchanged": False, "doc_template_sha_matches": False,
+           "code_unchanged_since_tag": False}
     if not tag_commit:
         return out
     out["head_contains_tag"] = _git_ok("merge-base", "--is-ancestor", CC.PREREG_TAG, "HEAD", repo=repo)
@@ -154,6 +159,11 @@ def prereg_state(repo=None):
     out["doc_unchanged"] = bool(out["doc_at_tag"] and os.path.isfile(os.path.join(repo, doc))
                                 and _git_ok("diff", "--quiet", CC.PREREG_TAG, "HEAD", "--", doc, repo=repo)
                                 and _git_ok("diff", "--quiet", CC.PREREG_TAG, "--", doc, repo=repo))
+    tagged_doc = _git("show", f"{CC.PREREG_TAG}:{doc}", repo=repo) if out["doc_at_tag"] else None
+    out["doc_template_sha_matches"] = bool(tagged_doc) and CC.template_sha256() in CC.PREREG_SHA_RE.findall(tagged_doc)
+    paths = list(CC.REGISTERED_CODE_PATHS)
+    out["code_unchanged_since_tag"] = bool(_git_ok("diff", "--quiet", CC.PREREG_TAG, "HEAD", "--", *paths, repo=repo)
+                                           and _git_ok("diff", "--quiet", CC.PREREG_TAG, "--", *paths, repo=repo))
     return out
 
 
@@ -168,8 +178,8 @@ def usability_warnings(git, prereg):
                    f"register on the commit you run: {CC.TAG_COMMANDS}")
     else:
         if not prereg.get("head_contains_tag"):
-            out.append(f"HEAD does not contain the tag {CC.PREREG_TAG}: run from a checkout whose HEAD contains it "
-                       f"(git merge-base --is-ancestor {CC.PREREG_TAG} HEAD must succeed)")
+            out.append(f"HEAD does not contain the tag {CC.PREREG_TAG}: check out the tagged commit (git checkout "
+                       f"--detach {CC.PREREG_TAG}) or, if no calibration has used the tag yet, {CC.RETAG}")
         if not prereg.get("doc_at_tag"):
             out.append(f"{CC.PREREG_DOC} is not in the tagged commit: commit the doc, then (before any calibration) "
                        f"move the tag: git tag -f -a {CC.PREREG_TAG} -m \"AUTOGOV-cal registration: {CC.PREREG_DOC} "
@@ -177,7 +187,25 @@ def usability_warnings(git, prereg):
         elif not prereg.get("doc_unchanged"):
             out.append(f"{CC.PREREG_DOC} differs from the tagged version: see git diff {CC.PREREG_TAG} -- "
                        f"{CC.PREREG_DOC}; restore it with git checkout {CC.PREREG_TAG} -- {CC.PREREG_DOC}")
+        if prereg.get("doc_at_tag") and not prereg.get("doc_template_sha_matches"):
+            out.append(f"the template_sha256 line of {CC.PREREG_DOC} at the tag is not this code's "
+                       f"({CC.TEMPLATE_SHA_COMMAND} prints it): put that line in the doc, commit, then {CC.RETAG}")
+        if not prereg.get("code_unchanged_since_tag"):
+            out.append(f"registered code changed since the tag (git diff {CC.PREREG_TAG} HEAD -- "
+                       f"{' '.join(CC.REGISTERED_CODE_PATHS)}; uncommitted changes count too): {CC.RETAG}")
     return out
+
+
+def scope_warnings(cells):
+    """[reason] when the selected cells are not the registered calibration set (load_tau refuses that tau)."""
+    names = sorted(_cell_name(c) for c in cells)
+    want = sorted(CC.registered_cells())
+    if names == want:
+        return []
+    return [f"the selected cells ({len(names)}) are not the registered calibration set ({len(want)} cells: runs "
+            f"{' '.join(CC.CALIBRATION_RUNS)} x {' '.join(CC.CALIBRATION_UNIVERSES)} x {' '.join(SELECT_SYSDIRS)}), "
+            f"so load_tau refuses the tau.json: calibrate with the default --runs/--universes (run_stage1.sh: "
+            f"UNIVERSES and LABEL_SEEDS unset)"]
 
 
 # ---------------------------------------------------------------------------
@@ -845,7 +873,7 @@ def run(campaign, out_dir, runs=None, universes=None, price_cache=None, max_roun
     done = {_cell_name(p["cell"]): stored_rows(p, out_dir) for p in preps}
 
     prereg = prereg_state()
-    for w in usability_warnings(git, prereg):
+    for w in usability_warnings(git, prereg) + scope_warnings(cells):
         log(f"[critic_cal] WARNING: {w}")
     session = {"session_id": f"{_utc_now()}-{os.getpid()}-{uuid.uuid4().hex[:8]}",
                "mode": "finalize_only" if finalize_only else "score", "status": "running", "started_utc": _utc_now(),
@@ -913,7 +941,7 @@ def run(campaign, out_dir, runs=None, universes=None, price_cache=None, max_roun
         _write_manifest(out_dir, session)
         log(f"[critic_cal] {'wrote' if written else 'reproduced'} {out_dir}/tau.json: status {rec['status']}, "
             f"tau {rec['tau']}, parse rate {rec['parse_rate']:.3f}, {rec['n_rows']} rows")
-        for w in usability_warnings(tau_git, prereg):
+        for w in usability_warnings(tau_git, prereg) + scope_warnings(cells):
             log(f"[critic_cal] WARNING: load_tau will refuse this tau.json: {w}")
         code = EXIT_OK if rec["status"] == "complete" else EXIT_PARSE_FAILED
         return {"exit_code": code, "status": rec["status"], "tau": rec["tau"], "n_expected": n_expected,

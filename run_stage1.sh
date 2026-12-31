@@ -38,13 +38,15 @@
 #                dry run (before any server starts; its prompt set must be the registered one), the run, the
 #                analysis -> OUT_ROOT/study2/ (analysis.md).
 #   critic_cal   tau calibration of the rubric critic of AUTOGOV-cal / REMO-cal (research.stage1.calibrate_critic;
-#                registered: the annotated tag autogov-cal-prereg exists, HEAD contains it, and
-#                research/docs/autogov_cal_prereg.md is in the tagged commit, unchanged). Rescores the logged 2024
+#                registered: the annotated tag autogov-cal-prereg exists, HEAD contains it,
+#                research/docs/autogov_cal_prereg.md is in the tagged commit, unchanged, its template_sha256
+#                line is this code's, and critic_cal.REGISTERED_CODE_PATHS are unchanged since the tag; the scope
+#                is the registered set: LABEL_SEEDS "0 2 3" and all six UNIVERSES). Rescores the logged 2024
 #                round-1 proposals of CAMPAIGN's debater, debater_stop and adap cells (adap only where the critic
 #                saw no memory) once each, no outcomes read -> OUT_ROOT/critic_cal/ (tau.json, calibration.md).
 #                Runs alone (JOB=critic_cal) and only with PREFIX_CACHING=off (so a passed stage1_pilot,
 #                PILOT_SUMMARY). CAL_LIMIT=K stops after K critic calls (exit 4; resubmit to resume); with
-#                CAL_LIMIT set a missing registration is only a WARNING, and the tau it writes is unusable
+#                CAL_LIMIT set a registration problem is only a WARNING, and the tau it writes is unusable
 #                (load_tau refuses it). Exit 3: parse rate < 0.90 (status failed, no tau).
 #
 # Options (environment variables; sbatch exports the submitting shell's environment):
@@ -292,30 +294,70 @@ if has_job critic_cal; then  # the AUTOGOV-cal registration (research/docs/autog
             die "$*"
         fi
     }
+    CAL_RETAG="git tag -f -a ${CAL_TAG} -m \"AUTOGOV-cal registration: ${CAL_PREREG} at this commit\" HEAD && git push -f origin ${CAL_TAG}"
     if ! git rev-parse -q --verify "refs/tags/${CAL_TAG}^{commit}" >/dev/null; then
         cal_prereg_problem "tag ${CAL_TAG} not found in ${ROOT_DIR}. If it is on GitHub: git fetch --tags origin." \
             "Otherwise register on the commit you run (in ${ROOT_DIR}): ${CAL_TAG_CMD}"
     else
         CAL_TAG_COMMIT="$(git rev-parse "${CAL_TAG}^{commit}")"
-        git merge-base --is-ancestor "${CAL_TAG}" HEAD || cal_prereg_problem "HEAD ($(git rev-parse HEAD)) does not" \
-            "contain the registration commit (tag ${CAL_TAG} = ${CAL_TAG_COMMIT}); run from a checkout whose HEAD" \
-            "contains it (git merge-base --is-ancestor ${CAL_TAG} HEAD must succeed)"
+        CAL_REG_OK=1
+        if ! git merge-base --is-ancestor "${CAL_TAG}" HEAD; then
+            CAL_REG_OK=0
+            cal_prereg_problem "HEAD ($(git rev-parse HEAD)) does not contain the registration commit (tag ${CAL_TAG} =" \
+                "${CAL_TAG_COMMIT}). Run from the tagged commit: git -C ${ROOT_DIR} checkout --detach ${CAL_TAG};" \
+                "or, if no calibration has used the tag yet, move it to this commit (in ${ROOT_DIR}): ${CAL_RETAG}"
+        fi
         if ! git cat-file -e "${CAL_TAG}:${CAL_PREREG}" 2>/dev/null; then
+            CAL_REG_OK=0
             cal_prereg_problem "${CAL_PREREG} is not in the tagged commit (tag ${CAL_TAG} = ${CAL_TAG_COMMIT}); commit" \
-                "the doc, then, before any calibration, move the tag: git tag -f -a ${CAL_TAG} -m" \
-                "\"AUTOGOV-cal registration: ${CAL_PREREG} at this commit\" HEAD && git push -f origin ${CAL_TAG}"
+                "the doc, then, before any calibration, move the tag (in ${ROOT_DIR}): ${CAL_RETAG}"
         elif [[ ! -f "$CAL_PREREG" ]]; then
+            CAL_REG_OK=0
             cal_prereg_problem "${CAL_PREREG} is missing from the working tree; restore it: git checkout ${CAL_TAG} -- ${CAL_PREREG}"
         elif ! git diff --quiet "${CAL_TAG}" HEAD -- "$CAL_PREREG"; then
+            CAL_REG_OK=0
             cal_prereg_problem "${CAL_PREREG} at HEAD differs from the registered version (tag ${CAL_TAG}); see it with" \
-                "git diff ${CAL_TAG} HEAD -- ${CAL_PREREG}; after the tag the doc changes only in its Deviations section," \
-                "on a new registration"
+                "git diff ${CAL_TAG} HEAD -- ${CAL_PREREG}. Restore the registered text: git checkout ${CAL_TAG} --" \
+                "${CAL_PREREG} && git commit -m 'Restore the registered AUTOGOV-cal doc' -- ${CAL_PREREG}; or, if no" \
+                "calibration has used the tag yet, register this text (in ${ROOT_DIR}): ${CAL_RETAG}"
         elif ! git diff --quiet HEAD -- "$CAL_PREREG"; then
+            CAL_REG_OK=0
             cal_prereg_problem "${CAL_PREREG} has uncommitted changes; see them with git diff -- ${CAL_PREREG} and" \
                 "discard them with git checkout -- ${CAL_PREREG}"
-        else
-            echo "AUTOGOV-cal registration: tag ${CAL_TAG} = ${CAL_TAG_COMMIT}, ${CAL_PREREG} unchanged"
+        else  # the tagged doc's template_sha256 line must be this code's (the doc calls it the authority)
+            CAL_SHA="$("$PYTHON" -m ace_harness.critic_cal template-sha --hex)" \
+                || die "critic_cal: python -m ace_harness.critic_cal template-sha failed in ${ROOT_DIR}"
+            CAL_TAGGED_DOC="$(git show "${CAL_TAG}:${CAL_PREREG}")"
+            if ! grep -qx "template_sha256: ${CAL_SHA}" <<< "$CAL_TAGGED_DOC"; then
+                CAL_REG_OK=0
+                cal_prereg_problem "the template_sha256 line of ${CAL_PREREG} at the tag (git show" \
+                    "${CAL_TAG}:${CAL_PREREG} | grep template_sha256) is not this code's ${CAL_SHA} (python -m" \
+                    "ace_harness.critic_cal template-sha). Put the printed line in the doc and commit it, then, before" \
+                    "any calibration, move the tag (in ${ROOT_DIR}): ${CAL_RETAG}"
+            fi
         fi
+        # the registered code (prompts, parsing, decision rule, governance, harness, wiring, tau rule, selection)
+        CAL_CODE_PATHS="$("$PYTHON" -c 'from ace_harness import critic_cal as c; print(" ".join(c.REGISTERED_CODE_PATHS))')" \
+            || die "critic_cal: cannot read critic_cal.REGISTERED_CODE_PATHS in ${ROOT_DIR}"
+        read -ra CAL_CODE <<< "$CAL_CODE_PATHS"
+        if ! git diff --quiet "${CAL_TAG}" HEAD -- "${CAL_CODE[@]}" || ! git diff --quiet "${CAL_TAG}" -- "${CAL_CODE[@]}"; then
+            CAL_REG_OK=0
+            cal_prereg_problem "registered code changed since the tag ${CAL_TAG}; see it with git diff ${CAL_TAG} --" \
+                "${CAL_CODE_PATHS}. Run the tagged code: git -C ${ROOT_DIR} checkout --detach ${CAL_TAG}; or, if no" \
+                "calibration has used the tag yet, add a dated entry to the doc's Deviations section, commit, and" \
+                "move the tag (in ${ROOT_DIR}): ${CAL_RETAG}"
+        fi
+        if [[ "$CAL_REG_OK" == "1" ]]; then
+            echo "AUTOGOV-cal registration: tag ${CAL_TAG} = ${CAL_TAG_COMMIT}, ${CAL_PREREG} unchanged," \
+                 "template_sha256 ${CAL_SHA}, registered code unchanged"
+        fi
+    fi
+    # the registered calibration set (prereg section 5.1); load_tau refuses a tau from any other scope
+    if [[ "${RUN_LIST[*]}" != "run1 run2 run3" || "${UNIVERSE_LIST[*]}" != "tech18 mag7 balanced15 sp30 diversified40 volatile25" ]]; then
+        cal_prereg_problem "critic_cal: the registered calibration set is runs run1 run2 run3 x universes tech18 mag7" \
+            "balanced15 sp30 diversified40 volatile25, and load_tau refuses a tau calibrated on any other (this job:" \
+            "runs ${RUN_LIST[*]}, universes ${UNIVERSE_LIST[*]}); submit with both unset: unset UNIVERSES LABEL_SEEDS," \
+            "then sbatch again"
     fi
     if [[ "$DIRTY" == "1" ]]; then  # load_tau refuses a tau.json whose calibration ran from a dirty tree
         cal_prereg_problem "critic_cal: the working tree has uncommitted changes to tracked files, and load_tau" \

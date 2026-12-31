@@ -31,6 +31,10 @@ Registered definitions (S = one system's finished cells, D = their decisions):
                       "frozen"), probe months, reopen events, final n_freezes, and the
                       months whose slow loop (Reflector + Curator) did not run
                       (governance.slow_loop false), also without each cell's first month.
+                      Probe months that stayed frozen (transition "stayed_frozen"): how many,
+                      in how many the slow loop ran, and the bullets the Curator added in
+                      them (governance.n_new_bullets): memory that grew while frozen, which
+                      the peer's method does not do.
   identical resubmission  share of consecutive round pairs (r, r+1) of one decision whose
                       allocations are equal (L1 <= 1e-9 pp, CASH included).
   tokens              per decision, from the tokens sidecars: total, and per role
@@ -50,6 +54,9 @@ Paired contrasts a - b, one pair per (run, universe) with both cells finished:
   For each: mean over pairs, per-run means and research.common.stats.sign_flip_permutation
   with universe clusters (exact over all 2^G sign patterns).
   Contrasts: AUTOGOV-cal - REMO-cal, AUTOGOV - REMO, AUTOGOV-cal - AUTOGOV, REMO-cal - REMO.
+  Only REMO-cal - REMO isolates the critic. AUTOGOV-cal - AUTOGOV is the calibrated critic plus
+  amendment A1 (demand_signal "admitted"), and AUTOGOV-cal - REMO-cal and AUTOGOV - REMO differ
+  in both the critic and the freeze-demand rule.
 Integrity:
   data_hash equal across the systems of each (run, universe) and to the reference's ace
   cells of the same (run, universe); each OUT_ROOT cell's governance_hash equal to this
@@ -58,7 +65,9 @@ Integrity:
   manifest that differs is a WARN with the field diff; one tau-file sha256 and one
   template sha256 across all cal cells (and the template equal to this checkout's);
   prefix_caching=off in the RUN_CONFIG of every OUT_ROOT run; git_dirty false in every
-  OUT_ROOT cell.
+  OUT_ROOT cell; every cal cell ran the calibration's registered code: its manifest git_sha
+  equals critic.tau_git_sha (tau.json's git_sha), or the two commits do not differ in
+  critic_cal.REGISTERED_CODE_PATHS (git diff in this checkout).
 
 Writes FILE.md and FILE.json (default OUT_ROOT/cal_analysis.md).
 """
@@ -66,6 +75,7 @@ import argparse
 import collections
 import json
 import os
+import subprocess
 
 import numpy as np
 
@@ -87,10 +97,14 @@ MC1_RANGE = (0.25, 0.75)
 MC2_MIN = 0.20
 IDENTICAL_TOL_PP = 1e-9
 DIVERGENCE_TOL_PP = 1e-6
-CONTRASTS = (("autogov_cal", "remo_cal", "governed - ungoverned, calibrated critic"),
-             ("autogov", "remo", "governed - ungoverned, legacy critic"),
-             ("autogov_cal", "autogov", "calibrated critic effect under AutoGovern"),
-             ("remo_cal", "remo", "calibrated critic effect under ReMo"))
+# Only REMO-CAL - REMO isolates the critic: AUTOGOV-CAL also has amendment A1 (demand_signal "admitted"), so
+# AUTOGOV-CAL - AUTOGOV is the critic plus A1, and the two governed - ungoverned contrasts differ in both the
+# critic and the freeze-demand rule (prereg doc section 7).
+CONTRASTS = (("autogov_cal", "remo_cal", "governed - ungoverned, calibrated critic, A1 MemoryCheck/Probe"),
+             ("autogov", "remo", "governed - ungoverned, legacy critic, legacy freeze demand"),
+             ("autogov_cal", "autogov", "calibrated critic + A1 MemoryCheck/Probe under AutoGovern (not a pure "
+                                        "critic effect)"),
+             ("remo_cal", "remo", "calibrated critic effect under ReMo (the only pure critic contrast)"))
 
 
 # ---------------------------------------------------------------------------
@@ -184,6 +198,7 @@ def system_stats(cells):
         k = sum(((c["tokens"].get("by_role") or {}).get(role) or {}).get("calls") or 0 for c in cells)
         by_role[role] = {"tokens_per_decision": _rate(t, n), "calls_per_decision": _rate(k, n), "tokens": t,
                          "calls": k}
+    stayed = [g for g in govs if g.get("mode") == "probe" and g.get("transition") == "stayed_frozen"]
     slow_skipped = [g.get("slow_loop") is False for g in govs]
     slow_skipped_later = [g.get("slow_loop") is False for rec, g in zip(recs, govs) if rec.get("task_idx", 0) > 0]
     n_freezes_final = 0
@@ -211,6 +226,9 @@ def system_stats(cells):
         "reopen_events": sum(g.get("transition") == "reopened" for g in govs),
         "frozen_months": sum(g.get("mode") == "frozen" for g in govs),
         "probe_months": sum(g.get("mode") == "probe" for g in govs),
+        "stayed_frozen_probe_months": len(stayed),
+        "stayed_frozen_probe_slow_loops": sum(g.get("slow_loop") is True for g in stayed),
+        "stayed_frozen_probe_new_bullets": sum(int(g.get("n_new_bullets") or 0) for g in stayed),
         "n_freezes_final": n_freezes_final,
         "slow_loop_skipped_months": sum(slow_skipped),
         "slow_loop_skipped_after_first": sum(slow_skipped_later),
@@ -303,6 +321,21 @@ def head_config(sysdir, manifest):
     return governance.make_config(PRESET[sysdir], max_rounds=k, debater_sizing_context=False, use_risk_tuner=False)
 
 
+def registered_code_diff(sha_a, sha_b, paths, repo=None):
+    """0 if commits sha_a and sha_b have the same content in paths, 1 if not, None if either is unknown here."""
+    repo = repo or C.REPO_ROOT
+    try:
+        for sha in (sha_a, sha_b):
+            if subprocess.run(["git", "-C", repo, "cat-file", "-e", f"{sha}^{{commit}}"], stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL).returncode != 0:
+                return None
+        rc = subprocess.run(["git", "-C", repo, "diff", "--quiet", sha_a, sha_b, "--", *paths],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+    except OSError:
+        return None
+    return {0: 0, 1: 1}.get(rc)
+
+
 def integrity(used, grid, root, reference=None):
     from ace_harness import critic_cal
     out = {"fail": [], "warn": []}
@@ -364,6 +397,33 @@ def integrity(used, grid, root, reference=None):
     out["template_matches_checkout"] = templates == [current] if templates else None
     if templates and templates != [current]:
         out["warn"].append(f"the cal cells' template_sha256 {templates} differs from this checkout's {current}")
+    # the cal cells ran the registered code the tau was calibrated with
+    code_ok, compared = True, {}
+    for c, cr in zip(cal_cells, critics):
+        if c["source"] != "root":
+            continue
+        name = f"{c['run']}/{c['universe']}/{c['sysdir']}"
+        cell_sha, tau_sha = c["manifest"].get("git_sha"), cr.get("tau_git_sha")
+        if not cell_sha or not tau_sha:
+            code_ok = False
+            out["fail"].append(f"{name}: manifest git_sha {cell_sha!r} or critic.tau_git_sha {tau_sha!r} is missing, "
+                               f"so the cell's code cannot be tied to the calibration's")
+            continue
+        if cell_sha == tau_sha:
+            continue
+        if (tau_sha, cell_sha) not in compared:
+            compared[(tau_sha, cell_sha)] = registered_code_diff(tau_sha, cell_sha, critic_cal.REGISTERED_CODE_PATHS)
+        rc = compared[(tau_sha, cell_sha)]
+        if rc is None:
+            code_ok = False
+            out["fail"].append(f"{name}: cannot compare the calibration commit {tau_sha} with the cell's commit "
+                               f"{cell_sha} in {C.REPO_ROOT}; run git fetch origin there, then analyze again")
+        elif rc:
+            code_ok = False
+            out["fail"].append(f"{name}: registered code differs between the calibration commit {tau_sha[:12]} and "
+                               f"the cell's commit {cell_sha[:12]}: git diff {tau_sha[:12]} {cell_sha[:12]} -- "
+                               f"{' '.join(critic_cal.REGISTERED_CODE_PATHS)}")
+    out["registered_code_matches_tau"] = code_ok
     # serving and tree
     root_runs = sorted({k[0] for k, c in used.items() if c["source"] == "root"})
     bad_serving = [run for run in root_runs if _serving(root, run) != "prefix caching off"]
@@ -445,6 +505,9 @@ def to_markdown(res):
             ("admitted share", "admitted_share", _pct), ("storage share (consolidated)", "storage_share", _pct),
             ("freeze events", "freeze_events", _f), ("frozen months", "frozen_months", _f),
             ("probe months", "probe_months", _f), ("reopen events", "reopen_events", _f),
+            ("probes that stayed frozen", "stayed_frozen_probe_months", _f),
+            ("  of which slow loop ran", "stayed_frozen_probe_slow_loops", _f),
+            ("  bullets added in them (memory grew while frozen)", "stayed_frozen_probe_new_bullets", _f),
             ("n_freezes (final, summed)", "n_freezes_final", _f),
             ("slow loop skipped (months)", "slow_loop_skipped_months", _f),
             ("slow loop skipped after month 1", "slow_loop_skipped_after_first", _f),
@@ -466,7 +529,10 @@ def to_markdown(res):
           + "; ".join(f"{LABELS.get(k, k)} {_pct(v['rate'])} -> {'pass' if v['pass'] else 'FAIL'}"
                       for k, v in ch["MC1"].items() if k != "rule"),
           f"- MC2 ({ch['MC2']['rule']}): {_pct(ch['MC2']['share'])} -> {'pass' if ch['MC2']['pass'] else 'FAIL'}"]
-    L += ["", "## Paired contrasts (a - b per run x universe; sign-flip test with universe clusters)", ""]
+    L += ["", "## Paired contrasts (a - b per run x universe; sign-flip test with universe clusters)", "",
+          "Only REMO-CAL - REMO isolates the calibrated critic. AUTOGOV-CAL also uses amendment A1 (only admitted "
+          "months enter the freeze window), so AUTOGOV-CAL - AUTOGOV is the critic plus A1, and AUTOGOV-CAL - "
+          "REMO-CAL and AUTOGOV - REMO differ in both the critic and the freeze-demand rule.", ""]
     for c in res["contrasts"]:
         L += [f"### {LABELS[c['a']]} - {LABELS[c['b']]} ({c['name']}): {c['n_pairs']} pairs"
               + (" (mixed serving: see the cells table)" if c["mixed_serving"] else ""), ""]
@@ -495,6 +561,7 @@ def to_markdown(res):
           f"- one tau file: {ig['one_tau_file']} {ig['tau_file_sha256']}; one template: {ig['one_template']} "
           f"{ig['template_sha256']} (matches this checkout: {ig['template_matches_checkout']})",
           f"- prefix_caching=off in RUN_CONFIG: {ig['prefix_caching_off']}; git_dirty false: {ig['git_clean']}",
+          f"- cal cells ran the calibration's registered code: {ig['registered_code_matches_tau']}",
           f"- overall: {'OK' if ig['ok'] else 'FAIL'}"]
     L += [f"- FAIL: {m}" for m in ig["fail"]] + [f"- WARN: {m}" for m in ig["warn"]]
     return "\n".join(L) + "\n"

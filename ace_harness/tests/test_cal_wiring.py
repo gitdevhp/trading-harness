@@ -322,6 +322,7 @@ def test_run_system_end_to_end():
             assert critic["tau_file"] == os.path.abspath(tau_file)
             assert critic["tau_file_sha256"] == _sha256_file(tau_file)
             assert critic["max_tokens"] == critic_cal.RUBRIC_MAX_TOKENS == 800
+            assert critic["tau_git_sha"] == "0" * 40 and critic["tau_prereg_tag_commit"] == "0" * 40   # cal_util
             assert set(critic["calibration"]) == {"n_parsed", "parse_rate", "accept_rate_at_tau"}
             assert man["output_budgets"]["debater"] == 800 and l_man["output_budgets"]["debater"] == 600
             assert man["args"]["critic_tau_file"] == tau_file
@@ -613,6 +614,22 @@ def test_run_run1_refresh_dry_run():
         assert p.returncode != 0 and "head_contains_tag" in p.stderr and "git tag -a autogov-cal-prereg" in p.stderr
         p = box.run(ONLY=cal, PREFIX_CACHING="off", CRITIC_TAU_FILE=os.path.join(tmp, "not_yet.json"))
         assert p.returncode == 0 and "WARNING: CRITIC_TAU_FILE" in p.stdout and "check-tau" in p.stdout, p.stdout
+        # a real (not dry) run whose vllm does not list --no-enable-prefix-caching stops before anything is
+        # written to RUN_DIR (box.run asserts the tree is unchanged); module and the venv are stand-ins
+        os.makedirs(os.path.join(box.home, "log"), exist_ok=True)
+        os.makedirs(os.path.join(box.root, "ReAct", "venv", "bin"), exist_ok=True)
+        open(os.path.join(box.root, "ReAct", "venv", "bin", "activate"), "w").close()
+        with open(os.path.join(box.bin, "module"), "w") as f:
+            f.write("#!/bin/sh\nexit 0\n")
+        os.chmod(os.path.join(box.bin, "module"), 0o755)
+        with open(os.path.join(box.bin, "vllm"), "w") as f:
+            f.write(_FAKE_VLLM.replace("--enable-prefix-caching, --no-enable-prefix-caching", "--enable-prefix-caching"))
+        p = box.run(ONLY=cal, PREFIX_CACHING="off", CRITIC_TAU_FILE=tau, DRY_RUN="0", SLURM_JOB_ID="901",
+                    VLLM_PORT="auto")
+        assert p.returncode != 0 and "does not list --no-enable-prefix-caching" in p.stderr, (p.stdout, p.stderr)
+        assert not os.path.exists(os.path.join(box.out, "run1")), "a refused job writes nothing to RUN_DIR"
+        with open(os.path.join(box.bin, "vllm"), "w") as f:
+            f.write(_FAKE_VLLM)
         # a dirty tree is refused for cal cells (legacy cells only warn)
         with open(os.path.join(box.root, "ace_harness", "universes.py"), "a") as f:
             f.write("\n# local edit\n")
@@ -623,7 +640,7 @@ def test_run_run1_refresh_dry_run():
     print("[cal_wiring] run_run1_refresh.sh DRY_RUN: port 8000 by default, VLLM_PORT=auto from SLURM_JOB_ID, ReAct "
           "cells refuse another port; cal cells need an absolute valid CRITIC_TAU_FILE, PREFIX_CACHING=off, "
           "RISK_TUNER=off, a clean tree and the price snapshot, and get --critic_tau_file and --log_requests; "
-          "no dry run writes a file")
+          "no dry run writes a file, nor a real run whose vllm lacks --no-enable-prefix-caching")
 
 
 def run_all():

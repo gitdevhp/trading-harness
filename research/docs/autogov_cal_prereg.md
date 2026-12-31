@@ -8,14 +8,16 @@ critic's prompts, parsing or decision rule, not the tau rule, not the
 calibration set, not the run set, and not the registered analysis. A deviation
 is recorded only as a dated entry in the "Deviations" section at the end of
 this file, on a new commit; the calibration job and `load_tau` refuse a
-calibration whose registration doc differs from the tagged one.
+calibration whose registration doc differs from the tagged one, whose tagged
+`template_sha256` line is not the calibrating code's, or whose registered code
+changed since the tag (section 5.3).
 
 The critic's prompts, both templates and three renders on fixed literal inputs
 are fingerprinted by `python -m ace_harness.critic_cal template-sha`
 (`critic_cal.template_sha256()`). This is the registered value; the text in
 section 3.3 is a copy for reading, and the line below is the authority:
 
-template_sha256: 2761674d9472679dfce7a3aed91f50c55d8f879a3a7677a056d8d0cabd8f2c60
+template_sha256: c219ff8b49bf99b7e5321a0c6718086042a3876248f64b7948b504e3dedd9cdc
 
 Registering (the user, on the cluster, in the checkout the job runs from; this
 session cannot push tags):
@@ -36,9 +38,17 @@ git push origin autogov-cal-prereg
 - **Amendment A1** (section 4) is a fidelity fix to AUTOGOV-cal's
   MemoryCheck/Probe, decided from the peer's text
   (paper/peer_paper_iclr2027.tex, Appendix, lines 1224-1268) before any
-  calibrated run, and before any tau existed.
-- Both arms are exploratory 2024 diagnostics. Nothing in this file was chosen
-  from 2024 returns or tokens. The items, the tie rule, RUBRIC_MAX_TOKENS
+  calibrated run, and before any tau existed. **A1 was decided after the 2024
+  results were seen**, which showed that the legacy AUTOGOV freeze never fired
+  (paper/finance_facts.md F241/F242). Its rule is taken from the peer's
+  Appendix, its window, threshold and probe period stay at the port's values
+  (3, 1/3, 3), and no value in it was set from 2024 tokens or returns. It
+  changes the mechanism behind the registered token-saving contrast
+  1 - T(autogov_cal) / T(remo_cal), which any report of that contrast must
+  disclose.
+- Both arms are exploratory 2024 diagnostics. No value in this file was chosen
+  from 2024 returns or tokens; REMO-cal and A1 were added after the 2024
+  results were seen (above). The items, the tie rule, RUBRIC_MAX_TOKENS
   (reply-size estimate of about 520 tokens x 1.5 = 800) and the
   manipulation-check thresholds come from the plan, from the code, or from
   reply size.
@@ -104,7 +114,8 @@ Temperature is 0.0 everywhere.
   holding_a| / 100, and the fee at engine_monthly.FEE_RATE (15 bps);
 - from round 2: the deviation it named in the previous round and the
   code-computed change on that asset since (p and H(p) before and after), or
-  that it named none, or that its reply could not be parsed;
+  that it named none, or that the deviation it named was not valid (and its
+  feedback was passed on as written), or that its reply could not be parsed;
 - the memory block, byte-identical to the legacy Debater's, when the arm shows
   memory (both arms show all memory; month 1 shows the empty-memory line).
 
@@ -192,8 +203,18 @@ no asset weight: not applicable (no asset weight)
 round >= 2 only, after a blank line, one of:
 Previous round ({r}): you named {asset} {direction} ({metric} = {value}). Since then on {asset}: p {old_p:.1f} -> {new_p:.1f}, H(p) {old_h:.1f} -> {new_h:.1f}.
 Previous round ({r}): you named no deviation.
+Previous round ({r}): your deviation was not valid (it needs an asset of this universe, overweight or underweight, a screener metric and its value as shown), so it was not used; your feedback was passed to the Solver as written.
 Previous round ({r}): your reply could not be parsed.
 ```
+
+The third line ("not valid") is used when the previous reply parsed and named a
+deviation (anything but null, an empty value or "none"/"null"/"n/a") that failed
+the evidence rule (section 3.4). It was added in review, before the tag, and is
+not in spec v2 section 3.5, which had only the other three lines: with only
+those, such a round was followed by "you named no deviation", which is false
+about the critic's own reply, whose feedback still reached the Solver. It can
+only follow a REMO-cal round: in AUTOGOV-cal an invalid deviation makes
+refine_signal false, so g_ref stops the task.
 
 Memory block: `\n\nExperience memory context:\n{playbook_text}\n` when memory is shown, else "".
 
@@ -230,8 +251,11 @@ Memory block: `\n\nExperience memory context:\n{playbook_text}\n` when memory is
 
 ## 4. Amendment A1: AUTOGOV-cal's MemoryCheck and Probe follow the peer's Appendix
 
-Decided from the peer's text before any calibrated run. The peer (tex
-1224-1268): "Only admitted tasks contribute to this window"; the demand signal
+Decided from the peer's text before any calibrated run, and after the 2024
+results were seen: they showed that the legacy AUTOGOV freeze never fired
+(paper/finance_facts.md F241/F242). Its rule is the peer's; its window,
+threshold and probe period stay at the port's values (3, 1/3, 3), and no value
+in it was set from 2024 tokens or returns. The peer (tex 1224-1268): "Only admitted tasks contribute to this window"; the demand signal
 of an admitted task is d_i = g_sto OR cites(rho, M); "a probe reopens it only if
 the probe task is admitted and its experience is judged worth storing", and
 "an experience that merely refers to existing memory ... does not by itself
@@ -256,6 +280,15 @@ existing branches are byte-identical):
 - Storage is the autogov preset's (unchanged): critic lessons are consolidated
   iff the month is not frozen, it is admitted, reviewed[-1].store_signal holds
   and the lessons are non-empty.
+- **Not the peer's: memory can grow while frozen.** The slow loop (Reflector +
+  Curator, block B) runs in every month whose mode is not "frozen", and a probe
+  month has mode "probe" while memory is still frozen. So in a probe month the
+  Reflector + Curator slow loop runs and can add bullets (and apply its bullet
+  checks) even when the probe does not reopen memory; the peer consolidates
+  nothing while frozen ("no new experience is consolidated until a later probe
+  reopens memory", tex 1263-1264). A1 keeps block B byte-identical, so this
+  holds in legacy AUTOGOV too. analyze_cal reports the probes that stayed
+  frozen, how many of them ran the slow loop, and the bullets added in them.
 
 REMO-cal has no freeze (preset remo, freeze_mode off) and stores the critic
 lessons of every admitted month (storage_mode immediate_admitted).
@@ -307,8 +340,22 @@ critic_cal.REQUIRED_TAU_KEYS, written once), calibration.md (counts and rates
 only), the rows and the request logs. tau reaches a run only through
 `--critic_tau_file`, which `load_tau` validates (status complete, the same
 template sha, model, rubric version, items, max_rounds and max_tokens,
-temperature 0, info_lag 0, prefix caching off, every row present, parse rate
->= 0.90, no outcomes, a clean tree, the registration).
+temperature 0, info_lag 0, prefix caching off, every row present, the
+calibration cells exactly the registered set of section 5.1 (54 cells, every
+sysdir with rows), parse rate >= 0.90, no outcomes, a clean tree, the
+registration).
+
+The registration as the calibration records it (tau.json `prereg`, required by
+`load_tau`): the tag exists and HEAD contains it; this doc is in the tagged
+commit and unchanged; the `template_sha256` line of this doc at the tag equals
+the calibrating code's `template_sha256()`; and the registered code,
+`critic_cal.REGISTERED_CODE_PATHS` (ace_harness/critic_cal.py, agents.py,
+memory.py, autogov_v2.py, governance.py, risk_harness.py, run_monthly.py and
+research/stage1/calibrate_critic.py), is unchanged between the tag and the
+calibration's tree. run_stage1.sh refuses to calibrate otherwise, and refuses a
+narrower RUNS/UNIVERSES scope. The template sha covers the prompt texts and
+renders only; the code check covers parsing, the decision rule, governance,
+the harness, the wiring, the tau rule and the selection.
 
 No GPU smoke run precedes the tag; the CPU `--check_only` pass on the real logs
 replaces it (no LLM call). If a GPU smoke run (CAL_LIMIT) is made anyway, only
@@ -354,6 +401,9 @@ Per system:
   (governance.mode "frozen"), probes and reopens;
 - months whose slow loop (Reflector + Curator) was skipped (governance.slow_loop
   false), so the source of any saving is visible;
+- probe months that stayed frozen (governance.transition "stayed_frozen"), how
+  many of them ran the slow loop, and the bullets added in them
+  (governance.n_new_bullets): memory that grew while frozen;
 - identical-resubmission rate (round r+1 allocations equal round r's);
 - tokens per decision, total and by role (solver, debater, reflector,
   consolidator);
@@ -372,8 +422,16 @@ and `stats.sign_flip_permutation(y, clusters=universe)` (6 clusters, exact):
 - token saving 1 - T(autogov_cal) / T(remo_cal), its decomposition by role,
   and the return difference;
 - the same for AUTOGOV - REMO;
-- critic effects AUTOGOV-cal - AUTOGOV and REMO-cal - REMO;
+- REMO-cal - REMO: the calibrated critic's effect under ReMo, the only pure
+  critic contrast;
+- AUTOGOV-cal - AUTOGOV: the calibrated critic plus A1 MemoryCheck/Probe under
+  AutoGovern, not a pure critic effect (the two arms also differ in
+  demand_signal, "admitted" versus "gsto");
 - the first divergence month.
+
+AUTOGOV-cal - REMO-cal and AUTOGOV - REMO differ in both the critic and the
+freeze-demand rule, so comparing the two governed-versus-ungoverned contrasts
+does not isolate either.
 
 Integrity checks:
 - data_hash equal across systems per (run, universe) and to the reference;
@@ -381,18 +439,25 @@ Integrity checks:
   (remo_cal 06b5f27d7bbb, autogov_cal 043e04070168); a mismatch with a
   reference manifest is a WARN with the field diff;
 - one tau-file sha and one template sha across all cal cells;
+- every cal cell ran the calibration's registered code: its manifest git_sha
+  equals tau.json's git_sha (recorded in the manifest's critic block), or the
+  two commits do not differ in critic_cal.REGISTERED_CODE_PATHS;
 - prefix_caching=off in RUN_CONFIG;
 - git_dirty false.
 
 ## 8. Not fixed, disclosed
 
 - F3: the monthly Reflector writes memory outside admission and g_sto (block
-  B), in every arm; g_sto governs a small share of writes.
+  B), in every arm; g_sto governs a small share of writes. In AUTOGOV and
+  AUTOGOV-cal this includes probe months that stay frozen: in a probe month the
+  Reflector + Curator slow loop runs and can add bullets even when the probe
+  does not reopen memory; the peer consolidates nothing while frozen.
 - F4/CRIT-13: legacy AUTOGOV's freeze demand counts every parsed review's store
   flag, rejected rounds included. Unchanged in the legacy arm; AUTOGOV-cal uses
   A1 instead.
 - F8: the probe/reopen and window sizes differ from the peer's (3, 1/3, 3
-  versus 20, 0.1, 20), in AUTOGOV and AUTOGOV-cal alike.
+  versus 20, 0.1, 20), in AUTOGOV and AUTOGOV-cal alike; and a probe month runs
+  the slow loop before it is known whether the probe reopens memory (F3 above).
 - F10: the critic sees only the final allocation of a round, not the Solver's
   trajectory.
 - REMO-cal can resubmit an identical proposal after empty feedback and be

@@ -22,14 +22,15 @@ Systems (paper name -> --systems value):
                                     every month, admitted or not)
   AUTOGOV          autogov         (AutoGovern Algorithm 2, the peer's method, for the critic's
                                     lessons; the Reflector's lessons are stored in every month
-                                    that is not frozen, outside admission and g_sto)
+                                    whose mode is not frozen, including probe months that stay
+                                    frozen, outside admission and g_sto)
   ADAP             adap_v2         (AutoGovern + outcome grounding; see governance.py)
   DEBATER+STOP     debater_stop    (ADAP's stops without memory)
   REMO-CAL         remo_cal        (opt-in: REMO's preset with the calibrated rubric critic,
                                     ace_harness/critic_cal.py; needs --critic_tau_file)
   AUTOGOV-CAL      autogov_cal     (opt-in: AUTOGOV with the calibrated rubric critic and the
-                                    peer's MemoryCheck/Probe demand, preset autogov_cal;
-                                    needs --critic_tau_file)
+                                    peer's MemoryCheck/Probe demand, preset autogov_cal; its
+                                    Reflector writes as AUTOGOV's; needs --critic_tau_file)
 
 Every run writes <stem>_tokens.json, <stem>_manifest.json and
 <stem>_decisions.jsonl next to <stem>_results.json (see accounting.py).
@@ -240,7 +241,9 @@ def run_system(system, tickers, start, end, output_dir, initial_capital=1_000_00
         extra["critic"] = {
             "kind": "rubric_cal", "version": cc.RUBRIC_VERSION, "template_sha256": tau_info["template_sha256"],
             "tau": tau_info["tau"], "tau_rule": tau_info["tau_rule"], "tau_file": tau_info["tau_file"],
-            "tau_file_sha256": tau_info["tau_file_sha256"], "max_tokens": cc.RUBRIC_MAX_TOKENS,
+            "tau_file_sha256": tau_info["tau_file_sha256"], "tau_git_sha": tau_info.get("git_sha"),
+            "tau_prereg_tag_commit": (tau_info.get("prereg") or {}).get("tag_commit"),
+            "max_tokens": cc.RUBRIC_MAX_TOKENS,
             "calibration": {"n_parsed": tau_info.get("n_parsed"), "parse_rate": tau_info.get("parse_rate"),
                             "accept_rate_at_tau": accept_rate.get("parsed") if isinstance(accept_rate, dict)
                             else None}}

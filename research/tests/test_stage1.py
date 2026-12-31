@@ -669,8 +669,9 @@ def make_standins(root):
     with open(os.path.join(repo, "research", "study2", "PREREG.md"), "w") as f:
         f.write("stand-in registration\n")
     os.makedirs(os.path.join(repo, "research", "docs"))
-    with open(os.path.join(repo, CAL_PREREG), "w") as f:
-        f.write("stand-in AUTOGOV-cal registration\n")
+    from ace_harness import critic_cal
+    with open(os.path.join(repo, CAL_PREREG), "w") as f:   # the registered template_sha256 line, as the real doc
+        f.write(f"stand-in AUTOGOV-cal registration\n\ntemplate_sha256: {critic_cal.template_sha256()}\n")
     with open(os.path.join(repo, "README"), "w") as f:
         f.write("stand-in checkout\n")
     subprocess.run(["git", "init", "-q", repo], check=True)
@@ -1147,6 +1148,33 @@ def test_run_stage1_critic_cal(tmp):
     _git(repo, "checkout", "-q", "HEAD~1", "--", CAL_PREREG)
     _git(repo, "commit", "-q", "-m", "restore the registration doc")
     _git(repo, "tag", "-f", "-a", CAL_TAG, "-m", "AUTOGOV-cal registration")
+    ok({}, "AUTOGOV-cal registration: tag autogov-cal-prereg = ", "registered code unchanged", cal_cmd + "\n")
+    # HEAD without the registration commit: names the checkout and the re-tag commands
+    _git(repo, "checkout", "-q", "--detach", "HEAD~1")
+    fails({}, "does not contain the registration commit", f"git -C {repo} checkout --detach {CAL_TAG}",
+          f"git push -f origin {CAL_TAG}")
+    _git(repo, "checkout", "-q", "-")
+    # a doc edited and committed after the tag: names the restore and the re-tag commands
+    with open(doc, "a") as f:
+        f.write("edited again\n")
+    _git(repo, "commit", "-q", "-am", "edit after the tag")
+    fails({}, "differs from the registered version", f"git checkout {CAL_TAG} -- {CAL_PREREG} && git commit",
+          f"git tag -f -a {CAL_TAG}")
+    _git(repo, "tag", "-f", "-a", CAL_TAG, "-m", "AUTOGOV-cal registration")
+    # the tagged doc's template_sha256 line must be this code's
+    text_doc = open(doc).read()
+    with open(doc, "w") as f:
+        f.write(re.sub(r"template_sha256: [0-9a-f]{64}", "template_sha256: " + "0" * 64, text_doc))
+    _git(repo, "commit", "-q", "-am", "a stale template_sha256 line")
+    _git(repo, "tag", "-f", "-a", CAL_TAG, "-m", "AUTOGOV-cal registration")
+    fails({}, "is not this code's", "python -m ace_harness.critic_cal template-sha", f"git push -f origin {CAL_TAG}")
+    with open(doc, "w") as f:
+        f.write(text_doc)
+    _git(repo, "commit", "-q", "-am", "the current template_sha256 line")
+    _git(repo, "tag", "-f", "-a", CAL_TAG, "-m", "AUTOGOV-cal registration")
+    # the registered calibration set: no narrower scope
+    fails({"UNIVERSES": "mag7"}, "the registered calibration set is runs run1 run2 run3", "unset UNIVERSES LABEL_SEEDS")
+    fails({"LABEL_SEEDS": "0 2"}, "the registered calibration set is runs run1 run2 run3")
     ok({}, "AUTOGOV-cal registration: tag autogov-cal-prereg = ", cal_cmd + "\n")
     # a real (not dry) run: the VLLM_PORT the job was given never reaches vLLM's environment (vLLM reads it as
     # its internal base port); this vllm stand-in records it and lists no caching flag, so the job stops there

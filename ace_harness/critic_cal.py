@@ -68,6 +68,19 @@ REQUIRED_TAU_KEYS = (
 NONDETERMINISTIC_TAU_KEYS = ("sessions", "created_utc")
 MIN_PARSE_RATE = 0.90
 
+# The registered calibration set (prereg doc section 5.1): campaign_2024 runs 1-3 x the six universes x
+# these sysdirs. load_tau refuses a tau.json whose inputs.cells are anything else (a narrower RUNS/UNIVERSES
+# scope finishes "complete" too). The universes equal research.common.campaign.UNIVERSE_ORDER (tested).
+CALIBRATION_RUNS = ("run1", "run2", "run3")
+CALIBRATION_UNIVERSES = ("tech18", "mag7", "balanced15", "sp30", "diversified40", "volatile25")
+CALIBRATION_SYSDIRS = ("debater", "debater_stop", "adap")
+# Code the registration covers beyond template_sha256 (parsing, the decision rule, the governance it feeds,
+# the harness it describes, the wiring, the tau rule and the selection): the calibration records whether
+# these files are unchanged since the tag (prereg.code_unchanged_since_tag) and load_tau requires it.
+REGISTERED_CODE_PATHS = ("ace_harness/critic_cal.py", "ace_harness/agents.py", "ace_harness/memory.py",
+                         "ace_harness/autogov_v2.py", "ace_harness/governance.py", "ace_harness/risk_harness.py",
+                         "ace_harness/run_monthly.py", "research/stage1/calibrate_critic.py")
+
 # The prereg doc carries exactly one line of this form (spec 4.6).
 PREREG_SHA_RE = re.compile(r"^template_sha256: ([0-9a-f]{64})$", re.MULTILINE)
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -76,8 +89,13 @@ _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TAG_COMMANDS = ('git tag -a autogov-cal-prereg -m "AUTOGOV-cal registration: '
                 'research/docs/autogov_cal_prereg.md at this commit" HEAD; git push origin autogov-cal-prereg')
 TEMPLATE_SHA_COMMAND = "python -m ace_harness.critic_cal template-sha"
-RECALIBRATE = ("re-run the calibration job from this commit (JOB=critic_cal PREFIX_CACHING=off ... "
-               "sbatch run_stage1.sh, runbook step 3)")
+RECALIBRATE = ("re-run the calibration job from this commit into a new OUT_ROOT (research/RUNBOOK.md section 8.5: "
+               "JOB=critic_cal ROOT_DIR=<checkout> CAMPAIGN=<campaign_2024> OUT_ROOT=<new dir> "
+               "PILOT_SUMMARY=<report_summary.json> PREFIX_CACHING=off VLLM_PORT=auto sbatch run_stage1.sh)")
+RETAG = ('before any usable calibration, move the tag to the commit you run: git tag -f -a autogov-cal-prereg '
+         '-m "AUTOGOV-cal registration: research/docs/autogov_cal_prereg.md at this commit" HEAD && '
+         'git push -f origin autogov-cal-prereg (add a dated Deviations entry to the doc first if anything '
+         'registered changed)')
 
 # --- the truthful harness text (spec 2; checked against ConvictionHarness.apply) ---
 HARNESS_TEXT = (
@@ -159,6 +177,9 @@ USER_TEMPLATES = {
     "prior_deviation": ("Previous round ({r}): you named {asset} {direction} ({metric} = {value}). "
                         "Since then on {asset}: p {old_p:.1f} -> {new_p:.1f}, H(p) {old_h:.1f} -> {new_h:.1f}."),
     "prior_none": "Previous round ({r}): you named no deviation.",
+    "prior_invalid": ("Previous round ({r}): your deviation was not valid (it needs an asset of this universe, "
+                      "overweight or underweight, a screener metric and its value as shown), so it was not used; "
+                      "your feedback was passed to the Solver as written."),
     "prior_unparsed": "Previous round ({r}): your reply could not be parsed.",
     "memory_block": "\n\nExperience memory context:\n{playbook_text}\n",
 }
@@ -166,6 +187,7 @@ USER_TEMPLATES = {
 _FLAG_KEYS = ("should_store", "should_refine")
 _DIRECTION = {"overweight": "decrease_risk", "underweight": "increase_conviction"}
 _ITEM_STR_RE = re.compile(r"\+?[0-9]+")
+_NO_DEVIATION_TEXT = ("", "null", "none", "n/a", "na", "no deviation")
 
 
 def _is_int(v) -> bool:
@@ -237,12 +259,28 @@ def _vol_text(view) -> str:
     return USER_TEMPLATES["binds"] if view["vol_binds"] else USER_TEMPLATES["not_binds"]
 
 
+def deviation_named(raw) -> bool:
+    """Whether a reply's raw "deviation" value names a deviation at all, valid or
+    not: False for null, false, an empty value, a dict or list of empty values,
+    and the strings in _NO_DEVIATION_TEXT ("none", "null", ...)."""
+    if raw is None or raw is False:
+        return False
+    if isinstance(raw, str):
+        return raw.strip().lower() not in _NO_DEVIATION_TEXT
+    if isinstance(raw, dict):
+        raw = list(raw.values())
+    if isinstance(raw, list):
+        return any(v not in (None, "", [], {}) and not (isinstance(v, str) and not v.strip()) for v in raw)
+    return True
+
+
 def render_messages(current_date, screener_text, state, p, view_p, view_ew, playbook_text,
                     round_num, max_rounds, prior) -> list:
     """[system, user] for one review. Pure string formatting on plain Python
     values: no numpy, no harness, no LLM. view_p / view_ew are
     ConvictionHarness.explain() outputs for p and the equal-weight proposal;
-    prior is None or {"round", "alloc", "h_p", "deviation", "parse_ok"}."""
+    prior is None or {"round", "alloc", "h_p", "deviation", "deviation_raw", "parse_ok"}
+    (deviation_raw may be absent: then a null deviation reads "you named no deviation")."""
     t = USER_TEMPLATES
     memory_block = t["memory_block"].format(playbook_text=playbook_text) if playbook_text else ""
     system = SYSTEM_TEMPLATE.format(round_num=round_num, max_rounds=max_rounds, harness_text=HARNESS_TEXT,
@@ -281,6 +319,8 @@ def render_messages(current_date, screener_text, state, p, view_p, view_ew, play
         r = round_num - 1
         if not prior.get("parse_ok"):
             line = t["prior_unparsed"].format(r=r)
+        elif prior.get("deviation") is None and deviation_named(prior.get("deviation_raw")):
+            line = t["prior_invalid"].format(r=r)   # named, but failed the evidence rule (not counted)
         elif prior.get("deviation") is None:
             line = t["prior_none"].format(r=r)
         else:
@@ -454,6 +494,30 @@ def decide(parsed: dict, tau) -> dict:
 
 
 # --- tau.json -----------------------------------------------------------------------------
+def registered_cells() -> list:
+    """The registered calibration cells as "run/universe/sysdir", in run, universe, sysdir order."""
+    return [f"{r}/{u}/{s}" for r in CALIBRATION_RUNS for u in CALIBRATION_UNIVERSES for s in CALIBRATION_SYSDIRS]
+
+
+def _registered_cells(inputs) -> tuple:
+    """(ok, why): inputs.cells lists each registered cell exactly once and nothing else."""
+    cells = inputs.get("cells") if isinstance(inputs, dict) else None
+    if not isinstance(cells, list):
+        return False, f"inputs.cells is {type(cells).__name__}, not a list"
+    got = [f"{c.get('run')}/{c.get('universe')}/{c.get('sysdir')}" if isinstance(c, dict) else repr(c) for c in cells]
+    want = registered_cells()
+    missing = [c for c in want if c not in got]
+    extra = sorted({c for c in got if c not in want})
+    dups = sorted({c for c in got if got.count(c) > 1})
+    if not (missing or extra or dups):
+        return True, ""
+    parts = [f"{len(got)} listed"]
+    for name, xs in (("missing", missing), ("not registered", extra), ("listed twice", dups)):
+        if xs:
+            parts.append(f"{len(xs)} {name} ({', '.join(xs[:4])}{', ...' if len(xs) > 4 else ''})")
+    return False, "; ".join(parts)
+
+
 def load_tau(path: str, max_rounds: int = 3) -> dict:
     """The validated tau.json record plus tau_file (absolute path) and
     tau_file_sha256 (sha256 of the file bytes). ValueError(reason) otherwise."""
@@ -479,6 +543,12 @@ def load_tau(path: str, max_rounds: int = 3) -> dict:
     current_sha = template_sha256()
     model = llm_client.DEBATER_MODEL
     tau = rec["tau"]
+    cells_ok, cells_why = _registered_cells(rec["inputs"])
+    by_sysdir = rec["by_sysdir"] if isinstance(rec["by_sysdir"], dict) else {}
+    sysdir_n = {s: (by_sysdir.get(s) or {}).get("n") if isinstance(by_sysdir.get(s), dict) else None
+                for s in CALIBRATION_SYSDIRS}
+    by_sysdir_ok = (set(by_sysdir) == set(CALIBRATION_SYSDIRS) and all(_is_int(n) and n >= 1 for n in sysdir_n.values())
+                    and sum(sysdir_n.values()) == rec["n_rows"])
     checks = [
         (rec["status"] == "complete",
          f"status is {rec['status']!r}, not 'complete' (a failed calibration has no usable tau)"),
@@ -509,6 +579,15 @@ def load_tau(path: str, max_rounds: int = 3) -> dict:
         (_is_int(rec["n_expected"]) and rec["n_expected"] >= 1 and _is_int(rec["n_rows"])
          and rec["n_rows"] == rec["n_expected"],
          f"n_rows {rec['n_rows']!r} != n_expected {rec['n_expected']!r}: calibration incomplete; resume it"),
+        (cells_ok,
+         f"inputs.cells is not the registered calibration set (prereg section 5.1: runs "
+         f"{'/'.join(CALIBRATION_RUNS)} x {len(CALIBRATION_UNIVERSES)} universes x {'/'.join(CALIBRATION_SYSDIRS)}, "
+         f"{len(CALIBRATION_RUNS) * len(CALIBRATION_UNIVERSES) * len(CALIBRATION_SYSDIRS)} cells): {cells_why}; "
+         f"calibrate with the default scope (no UNIVERSES or LABEL_SEEDS override): {RECALIBRATE}"),
+        (by_sysdir_ok,
+         f"by_sysdir has rows per sysdir {sysdir_n} (keys {sorted(by_sysdir)}), not every one of "
+         f"{list(CALIBRATION_SYSDIRS)} with at least one row and n_rows {rec['n_rows']!r} in total: not the "
+         f"registered calibration set; {RECALIBRATE}"),
         (_is_num(rec["parse_rate"]) and rec["parse_rate"] >= MIN_PARSE_RATE,
          f"parse_rate {rec['parse_rate']!r} < {MIN_PARSE_RATE}"),
         (rec["uses_outcomes"] is False, f"uses_outcomes is {rec['uses_outcomes']!r}, must be false"),
@@ -526,6 +605,15 @@ def load_tau(path: str, max_rounds: int = 3) -> dict:
          f"prereg.doc_unchanged is {prereg.get('doc_unchanged')!r}: {PREREG_DOC} differs from the tag; "
          f"see the change with: git diff {PREREG_TAG} -- {PREREG_DOC}; restore it with: "
          f"git checkout {PREREG_TAG} -- {PREREG_DOC}; then {RECALIBRATE}"),
+        (prereg.get("doc_template_sha_matches") is True,
+         f"prereg.doc_template_sha_matches is {prereg.get('doc_template_sha_matches')!r}: the template_sha256 line "
+         f"of {PREREG_DOC} at the tag is not the calibrating code's {TEMPLATE_SHA_COMMAND}; see it with: git show "
+         f"{PREREG_TAG}:{PREREG_DOC} | grep template_sha256; put the printed line in the doc, commit, then {RETAG}; "
+         f"then {RECALIBRATE}"),
+        (prereg.get("code_unchanged_since_tag") is True,
+         f"prereg.code_unchanged_since_tag is {prereg.get('code_unchanged_since_tag')!r}: registered code changed "
+         f"between the tag and the calibration; see it with: git diff {PREREG_TAG} HEAD -- "
+         f"{' '.join(REGISTERED_CODE_PATHS)}; {RETAG}; then {RECALIBRATE}"),
     ]
     for ok, reason in checks:
         if not ok:
@@ -618,7 +706,8 @@ class RubricCritic(Debater):
             llm_client.note_unparsed("debater")
         dec = decide(parsed, self.tau)
         self._prior = {"round": round_num, "alloc": dict(view["p"]), "h_p": dict(view["h_p"]),
-                       "deviation": parsed["deviation"], "parse_ok": parsed["parse_ok"]}
+                       "deviation": parsed["deviation"], "deviation_raw": copy.deepcopy(parsed["deviation_raw"]),
+                       "parse_ok": parsed["parse_ok"]}
         return {
             "verdict": dec["verdict"], "verdict_norm": dec["verdict_norm"], "parse_ok": parsed["parse_ok"],
             "direction": dec["direction"], "feedback": parsed["feedback"], "lessons": parsed["lessons"],

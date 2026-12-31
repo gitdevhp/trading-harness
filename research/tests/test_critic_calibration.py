@@ -171,7 +171,7 @@ def _clean_registered():
     stack.enter_context(_patched(CAL, "git_state", lambda repo=None: {"git_sha": "a" * 40, "git_dirty": False}))
     stack.enter_context(_patched(CAL, "prereg_state", lambda repo=None: {
         "tag": CC.PREREG_TAG, "tag_commit": "b" * 40, "head_contains_tag": True, "doc_at_tag": True,
-        "doc_unchanged": True}))
+        "doc_unchanged": True, "doc_template_sha_matches": True, "code_unchanged_since_tag": True}))
     return stack
 
 
@@ -277,8 +277,21 @@ def test_end_to_end(fx, out):
     assert tau["inputs"]["selection_sha256"] == sel["selection_sha256"] and len(tau["inputs"]["cells"]) == 12
     assert tau["model"] == llm_client.DEBATER_MODEL and tau["template_sha256"] == CC.template_sha256()
     assert len(tau["sessions"]) == 1 and tau["sessions"][0]["serving"]["prefix_caching"] == "off"
-    loaded = CC.load_tau(os.path.join(out, "tau.json"), max_rounds=3)   # what run_monthly will accept
+    # load_tau refuses any calibration set but the registered one (runs 1-3 x six universes x three sysdirs);
+    # the fixture has fewer runs and universes, so it is accepted only with the registered set narrowed to it
+    try:
+        CC.load_tau(os.path.join(out, "tau.json"), max_rounds=3)
+        raise AssertionError("load_tau accepted a calibration on a narrower set than the registered one")
+    except ValueError as exc:
+        assert "inputs.cells is not the registered calibration set" in str(exc) and "missing" in str(exc), exc
+        assert "no UNIVERSES or LABEL_SEEDS override" in str(exc) and "research/RUNBOOK.md section 8.5" in str(exc)
+    fx_runs = tuple(sorted({c["run"] for c in tau["inputs"]["cells"]}))
+    fx_unis = tuple(u for u in C.UNIVERSE_ORDER if u in {c["universe"] for c in tau["inputs"]["cells"]})
+    with _patched(CC, "CALIBRATION_RUNS", fx_runs), _patched(CC, "CALIBRATION_UNIVERSES", fx_unis):
+        loaded = CC.load_tau(os.path.join(out, "tau.json"), max_rounds=3)   # what run_monthly will accept
     assert loaded["tau"] == tau["tau"]
+    assert CC.CALIBRATION_UNIVERSES == C.UNIVERSE_ORDER and CC.CALIBRATION_SYSDIRS == CAL.SELECT_SYSDIRS
+    assert len(CC.registered_cells()) == 54
     assert os.path.exists(os.path.join(out, "calibration.md")) and not os.path.exists(os.path.join(out, "progress.json"))
     md = open(os.path.join(out, "calibration.md")).read()
     assert f"tau = **{tau['tau']}**" in md and "| debater |" in md
@@ -559,21 +572,44 @@ def test_prereg_state(tmp):
         subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-C", repo, *args],
                        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     doc = os.path.join(repo, CC.PREREG_DOC)
-    open(doc, "w").write("registered\n")
+    open(doc, "w").write(f"registered\n\ntemplate_sha256: {CC.template_sha256()}\n")
     open(os.path.join(repo, "README"), "w").write("x\n")
+    code = os.path.join(repo, CC.REGISTERED_CODE_PATHS[-1])   # research/stage1/calibrate_critic.py
+    os.makedirs(os.path.dirname(code))
+    open(code, "w").write("# registered code\n")
     subprocess.run(["git", "init", "-q", repo], check=True)
     git("add", "README")
     git("commit", "-q", "-m", "first")
     st = CAL.prereg_state(repo)
     assert st["tag"] is None and not st["head_contains_tag"] and not st["doc_unchanged"]
+    assert not st["doc_template_sha_matches"] and not st["code_unchanged_since_tag"]
     assert any("git tag -a autogov-cal-prereg" in w for w in CAL.usability_warnings({"git_dirty": False}, st))
-    git("add", CC.PREREG_DOC)
+    git("add", CC.PREREG_DOC, CC.REGISTERED_CODE_PATHS[-1])
     git("commit", "-q", "-m", "doc")
     git("tag", "-a", CC.PREREG_TAG, "-m", "registration")
     st = CAL.prereg_state(repo)
     assert st["tag"] == CC.PREREG_TAG and st["head_contains_tag"] and st["doc_at_tag"] and st["doc_unchanged"]
+    assert st["doc_template_sha_matches"] and st["code_unchanged_since_tag"]
     assert re.fullmatch(r"[0-9a-f]{40}", st["tag_commit"]) and CAL.usability_warnings({"git_dirty": False}, st) == []
     assert CAL.git_state(repo)["git_dirty"] is False
+    # registered code changed after the tag (uncommitted, then committed): code_unchanged_since_tag is false
+    open(code, "a").write("tau = 0\n")
+    st = CAL.prereg_state(repo)
+    assert st["doc_unchanged"] and st["doc_template_sha_matches"] and not st["code_unchanged_since_tag"]
+    git("commit", "-q", "-am", "change registered code after the tag")
+    st = CAL.prereg_state(repo)
+    assert not st["code_unchanged_since_tag"]
+    assert any("registered code changed since the tag" in w and "git tag -f -a autogov-cal-prereg" in w
+               for w in CAL.usability_warnings({"git_dirty": False}, st))
+    git("revert", "--no-edit", "HEAD")
+    st = CAL.prereg_state(repo)
+    assert st["code_unchanged_since_tag"], "a revert restores the registered content"
+    # a tagged doc whose template_sha256 line is not this code's
+    with _patched(CC, "template_sha256", lambda: "f" * 64):
+        st = CAL.prereg_state(repo)
+        assert st["doc_unchanged"] and not st["doc_template_sha_matches"]
+        assert any("template_sha256 line" in w and "git tag -f -a" in w
+                   for w in CAL.usability_warnings({"git_dirty": False}, st))
     open(doc, "a").write("edit\n")
     st = CAL.prereg_state(repo)
     assert st["head_contains_tag"] and not st["doc_unchanged"] and CAL.git_state(repo)["git_dirty"] is True
@@ -582,11 +618,13 @@ def test_prereg_state(tmp):
     git("commit", "-q", "-am", "edit after the tag")
     st = CAL.prereg_state(repo)
     assert not st["doc_unchanged"] and st["head_contains_tag"]
-    git("checkout", "-q", "HEAD~2")   # a commit before the tag
+    git("checkout", "-q", CC.PREREG_TAG + "~1")   # a commit before the tag
     st = CAL.prereg_state(repo)
     assert st["tag"] == CC.PREREG_TAG and not st["head_contains_tag"]
-    print("[calibrate_critic] prereg_state: tag, HEAD contains it, doc in the tagged commit and unchanged; "
-          "every problem's warning names its fix")
+    assert any(f"git checkout --detach {CC.PREREG_TAG}" in w for w in CAL.usability_warnings({"git_dirty": False}, st))
+    print("[calibrate_critic] prereg_state: tag, HEAD contains it, doc in the tagged commit and unchanged, its "
+          "template_sha256 line this code's, registered code unchanged since the tag; every problem's warning "
+          "names its fix")
 
 
 # ---------------------------------------------------------------------------

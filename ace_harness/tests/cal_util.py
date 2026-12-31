@@ -16,7 +16,13 @@ DROP = object()
 VALID_SERVING = {"prefix_caching": "off", "vllm_log_prefix_caching": "False",
                  "llm_base_url": "http://127.0.0.1:8000/v1"}
 VALID_PREREG = {"tag": critic_cal.PREREG_TAG, "tag_commit": "0" * 40, "head_contains_tag": True,
-                "doc_unchanged": True}
+                "doc_at_tag": True, "doc_unchanged": True, "doc_template_sha_matches": True,
+                "code_unchanged_since_tag": True}
+# inputs.cells of the registered calibration set (load_tau checks run, universe and sysdir of each)
+VALID_CELLS = [{"cell": c, "run": c.split("/")[0], "universe": c.split("/")[1], "sysdir": c.split("/")[2]}
+               for c in critic_cal.registered_cells()]
+# rows per sysdir (198 + 198 + 153 = 549)
+_BY_SYSDIR_N = {"debater": 198, "debater_stop": 198, "adap": 153}
 
 # A plausible distribution of rubric totals over the parsed rows (sums to 540).
 _COUNTS = (0, 1, 3, 8, 20, 45, 80, 110, 120, 90, 45, 15, 3)
@@ -39,15 +45,15 @@ def valid_tau_record(tau, **overrides) -> dict:
         "distribution": {str(t): c for t, c in enumerate(_COUNTS)},
         "item_distributions": {k: {str(v): 0 for v in range(critic_cal.ITEM_MAX + 1)}
                                for k in critic_cal.RUBRIC_ITEMS},
-        "by_sysdir": {s: {"n": 0, "accept_rate_at_tau": at_tau, "parse_rate": 1.0}
-                      for s in ("debater", "debater_stop", "adap")},
+        "by_sysdir": {s: {"n": n, "accept_rate_at_tau": at_tau, "parse_rate": 1.0}
+                      for s, n in _BY_SYSDIR_N.items()},
         "by_universe": {}, "median_low": 7, "median_high": 7, "shares": shares,
         "accept_rate_at_tau": {"parsed": at_tau, "all_rows": at_tau * n_parsed / _N_EXPECTED},
         "direction_mix": {"well_calibrated": 0.5, "decrease_risk": 0.3, "increase_conviction": 0.2},
         "deviation_null_share": 0.2, "refine_true_share": 0.3, "store_true_share": 0.4,
         "uses_outcomes": False, "prereg": dict(VALID_PREREG),
         "inputs": {"campaign": "/tmp/campaign_2024", "price_cache": "/tmp/campaign_2024/price_cache",
-                   "selection_sha256": "0" * 64, "cells": []},
+                   "selection_sha256": "0" * 64, "cells": [dict(c) for c in VALID_CELLS]},
         "git_sha": "0" * 40, "git_dirty": False, "sessions": [], "created_utc": "2026-12-30T00:00:00Z",
     }
     if tau is DROP:
