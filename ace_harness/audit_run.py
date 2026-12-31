@@ -46,7 +46,8 @@ REFLECTOR_CAPS = (550, 800)
 CURATOR_CAP = 800
 # make_table's order; tests/test_core.py checks they still match.
 UNIVERSES = ("tech18", "mag7", "balanced15", "sp30", "diversified40", "volatile25")
-SYSTEMS = ("qwen", "react", "harness", "memory", "debater", "dual", "adap", "remo", "autogov", "debater_stop")
+SYSTEMS = ("qwen", "react", "harness", "memory", "debater", "dual", "adap", "remo", "autogov", "debater_stop",
+           "remo_cal", "autogov_cal")
 _NOT_RESULTS = ("_tokens.json", "_manifest.json", "_evidence.json", "_riskparams.json", "comparison_metrics.json")
 _BULLET_RE = re.compile(r"^\[[a-z]{1,3}-\d{5}\] helpful=")  # memory.ExperienceMemory.save
 _WINDOW_SLACK_DAYS = 6  # first/last trading day vs requested dates (holidays, weekends)

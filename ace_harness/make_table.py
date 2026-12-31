@@ -33,6 +33,7 @@ SYSTEMS = [
     ("qwen", "QWEN"), ("react", "REACT"), ("harness", "HARNESS"),
     ("memory", "HARNESS+MEMORY"), ("debater", "HARNESS+DEBATER"), ("dual", "DUAL"), ("adap", "ADAP"),
     ("remo", "REMO"), ("autogov", "AUTOGOV"), ("debater_stop", "DEBATER+STOP"),
+    ("remo_cal", "REMO-CAL"), ("autogov_cal", "AUTOGOV-CAL"),
 ]
 HEADER = ["Model", "System", "Universe", "TotalRet%", "CAGR%", "AnnVol%", "Sharpe", "Sortino", "Calmar",
           "MaxDD%", "LLM_Calls", "Prompt_Tokens", "Completion_Tokens", "Total_Tokens"]

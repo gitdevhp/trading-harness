@@ -37,9 +37,18 @@
 #                contains it, research/study2/PREREG.md equals the tagged text and is unchanged): the prompt
 #                dry run (before any server starts; its prompt set must be the registered one), the run, the
 #                analysis -> OUT_ROOT/study2/ (analysis.md).
+#   critic_cal   tau calibration of the rubric critic of AUTOGOV-cal / REMO-cal (research.stage1.calibrate_critic;
+#                registered: the annotated tag autogov-cal-prereg exists, HEAD contains it, and
+#                research/docs/autogov_cal_prereg.md is in the tagged commit, unchanged). Rescores the logged 2024
+#                round-1 proposals of CAMPAIGN's debater, debater_stop and adap cells (adap only where the critic
+#                saw no memory) once each, no outcomes read -> OUT_ROOT/critic_cal/ (tau.json, calibration.md).
+#                Runs alone (JOB=critic_cal) and only with PREFIX_CACHING=off (so a passed stage1_pilot,
+#                PILOT_SUMMARY). CAL_LIMIT=K stops after K critic calls (exit 4; resubmit to resume); with
+#                CAL_LIMIT set a missing registration is only a WARNING, and the tau it writes is unusable
+#                (load_tau refuses it). Exit 3: parse rate < 0.90 (status failed, no tau).
 #
 # Options (environment variables; sbatch exports the submitting shell's environment):
-#   JOB="determinism"   any of: determinism memlog base shadows study2.
+#   JOB="determinism"   any of: determinism memlog base shadows study2 critic_cal (critic_cal only alone).
 #   CAMPAIGN=dir        default ${ROOT_DIR}/campaign_2024. Only read, never written.
 #   OUT_ROOT=dir        default ${ROOT_DIR}/stage1_2024. Submit again with the same variables to resume:
 #                       finished cells and shadow rows are skipped.
@@ -64,6 +73,12 @@
 #   ROOT_DIR=dir        the checkout to run from (default: the cluster path below). PYTHON=python is the
 #                       interpreter used after the venv is activated. HF_HOME is always $HOME/hf_cache, as in
 #                       run_run1_refresh.sh (STAGE1_HF_HOME overrides it for the tests only).
+#   VLLM_PORT=8000      the vLLM port: 8000 (default), a number in 1024-65535, or auto. auto (needs SLURM_JOB_ID)
+#                       takes python -m ace_harness.vllm_port --job_id $SLURM_JOB_ID: 8100 + job id % 800, or the
+#                       next free port. VLLM_PORT=auto lets jobs on different GPUs run at once (two jobs on one node
+#                       get different ports); if the chosen port answers before this job's server starts, it is
+#                       re-resolved once, skipping that port.
+#   CAL_LIMIT=K         critic_cal only: at most K critic calls in this job (a smoke test; see critic_cal above).
 #
 # Integrity:
 #   * OUT_ROOT/RUN_CONFIG: its first line holds the commit, model, max_tokens, window and campaign path
@@ -87,8 +102,9 @@
 #   * vLLM's startup log (OUT_ROOT/vllm_<job>_<server>.log) must show the requested enable_prefix_caching
 #     value; its prefix-cache counters are saved when each server stops (vllm_metrics_*.txt).
 #
-# Submit from the repo root (log/ must exist). Every job serves vLLM on port 8000, so chain the jobs with
-# --dependency and never run two at once. afterany keeps the chain going after a timeout; shadows checks
+# Submit from the repo root (log/ must exist). Every job serves vLLM on VLLM_PORT (default 8000): with the
+# default, chain the jobs with --dependency and never run two at once; with VLLM_PORT=auto, jobs on different
+# GPUs may run at once. afterany keeps the chain going after a timeout; shadows checks
 # for finished memlog cells itself:
 #   C=$PWD/campaign_2024; O=$PWD/stage1_2024
 #   j1=$(JOB=determinism CAMPAIGN=$C OUT_ROOT=$O sbatch --parsable run_stage1.sh)
@@ -116,7 +132,8 @@
 # price_cache/, runK/{ASSET_ORDER,RUN_CONFIG,COMMIT,price_cache.sha256}, runK/<universe>/{memlog,base}/,
 # memlog_compare.{md,json}, base_summary.{md,json}, determinism/{A1,B1,A2,A3,B3,A4}/,
 # determinism/report.{md,json}, determinism/report_summary.json, shadows/ (manifest.json records the
-# serving setting), study2/, vllm_<job>_<server>.log, vllm_metrics_*.txt.
+# serving setting), study2/, critic_cal/ (selection.json, rows/, manifest.json, tau.json, calibration.md),
+# vllm_<job>_<server>.log, vllm_metrics_*.txt.
 # The analysis steps (compare_memlog, summarize_base, determinism_compare, analyze_shadows,
 # analyze_study2) are CPU only and can be rerun by hand from the repo root with the same arguments.
 
@@ -155,7 +172,17 @@ unset ACE_TEMPERATURE
 unset ACE_REQUEST_LOG   # every step writes its own request logs
 
 MODEL="Qwen/Qwen2.5-32B-Instruct-AWQ"
-VLLM_PORT=8000
+VLLM_PORT="${VLLM_PORT:-8000}"
+VLLM_PORT_MODE=fixed
+if [[ "$VLLM_PORT" == "auto" ]]; then
+    VLLM_PORT_MODE=auto
+    [[ -n "${SLURM_JOB_ID:-}" ]] || die "VLLM_PORT=auto needs SLURM_JOB_ID; set VLLM_PORT=<number> outside SLURM"
+    VLLM_PORT="$("$PYTHON" -m ace_harness.vllm_port --job_id "$SLURM_JOB_ID")" || die "no free port for VLLM_PORT=auto"
+    echo "VLLM_PORT=auto: job ${SLURM_JOB_ID} serves on port ${VLLM_PORT}"
+fi
+[[ "$VLLM_PORT" =~ ^[0-9]+$ ]] && (( VLLM_PORT >= 1024 && VLLM_PORT <= 65535 )) || die "VLLM_PORT must be auto or 1024-65535"
+export -n VLLM_PORT   # only --port: vLLM reads an exported VLLM_PORT as its internal base port (VLLM_PORT=auto via sbatch)
+PORT_RERESOLVED=0
 export REACT_MODEL="$MODEL"
 export ACE_LLM_BASE_URL="http://127.0.0.1:${VLLM_PORT}/v1"
 export ACE_SOLVER_MODEL="$MODEL"
@@ -186,7 +213,7 @@ PILOT_SUMMARY_SET=""
 [[ -z "${PILOT_SUMMARY:-}" ]] || PILOT_SUMMARY_SET="$(abspath "$PILOT_SUMMARY")"
 
 # ── Validate the variables ───────────────────────────────────────────────────
-ALL_JOBS=(determinism memlog base shadows study2)
+ALL_JOBS=(determinism memlog base shadows study2 critic_cal)
 read -ra JOB_LIST <<< "$JOB"
 (( ${#JOB_LIST[@]} > 0 )) || die "JOB is empty; choose from: ${ALL_JOBS[*]}"
 for j in "${JOB_LIST[@]}"; do
@@ -194,6 +221,12 @@ for j in "${JOB_LIST[@]}"; do
 done
 has_job() { [[ " ${JOB_LIST[*]} " == *" $1 "* ]]; }
 [[ "$PREFIX_CACHING" == "on" || "$PREFIX_CACHING" == "off" ]] || die "PREFIX_CACHING must be on or off"
+if has_job critic_cal; then
+    # one shared server has one caching setting (memlog wants it on), and tau must come from one job alone
+    [[ "${#JOB_LIST[@]}" == "1" ]] || die "critic_cal runs alone (JOB=critic_cal), not with: ${JOB}"
+    [[ "$PREFIX_CACHING" == "off" ]] || die "critic_cal: tau must be served deterministically (PREFIX_CACHING=off)"
+    [[ -z "${CAL_LIMIT:-}" || "$CAL_LIMIT" =~ ^[0-9]+$ ]] || die "CAL_LIMIT must be a non-negative integer"
+fi
 [[ "$REQUIRE_CLEAN" == "0" || "$REQUIRE_CLEAN" == "1" ]] || die "REQUIRE_CLEAN must be 0 or 1"
 [[ "$ALLOW_ENV_MISMATCH" == "0" || "$ALLOW_ENV_MISMATCH" == "1" ]] || die "ALLOW_ENV_MISMATCH must be 0 or 1"
 if has_job memlog && [[ "$PREFIX_CACHING" == "off" ]]; then
@@ -218,11 +251,11 @@ RUN_LIST=()
 for s in "${SEED_LIST[@]}"; do RUN_LIST+=("$(run_name "$s")"); done
 [[ -d "$CAMPAIGN" ]] || die "CAMPAIGN=${CAMPAIGN} is not a directory"
 NEEDS_PRICES=0
-for j in determinism memlog base shadows; do has_job "$j" && NEEDS_PRICES=1; done
+for j in determinism memlog base shadows critic_cal; do has_job "$j" && NEEDS_PRICES=1; done
 SHARED_JOBS=0
-for j in memlog base shadows study2; do has_job "$j" && SHARED_JOBS=1; done
+for j in memlog base shadows study2 critic_cal; do has_job "$j" && SHARED_JOBS=1; done
 CELL_JOBS=0
-for j in memlog base shadows; do has_job "$j" && CELL_JOBS=1; done
+for j in memlog base shadows critic_cal; do has_job "$j" && CELL_JOBS=1; done
 
 # ── Git ──────────────────────────────────────────────────────────────────────
 COMMIT="$(git rev-parse HEAD)" || die "${ROOT_DIR} is not a git checkout"
@@ -245,6 +278,49 @@ if has_job study2; then  # the registration, checked as research/study2/run_stud
         || die "${PREREG} at HEAD differs from the registered version (tag ${REG_TAG})"
     git diff --quiet HEAD -- "$PREREG" || die "${PREREG} has uncommitted changes"
     echo "Study 2 registration: tag ${REG_TAG} = $(git rev-parse "${REG_TAG}^{commit}"), ${PREREG} unchanged"
+fi
+if has_job critic_cal; then  # the AUTOGOV-cal registration (research/docs/autogov_cal_prereg.md); every message
+    # names the command that fixes it. The tag is made and pushed by hand on the commit the job runs from.
+    CAL_PREREG=research/docs/autogov_cal_prereg.md
+    CAL_TAG=autogov-cal-prereg
+    CAL_TAG_CMD="git tag -a ${CAL_TAG} -m \"AUTOGOV-cal registration: ${CAL_PREREG} at this commit\" HEAD && git push origin ${CAL_TAG}"
+    cal_prereg_problem() {
+        if [[ -n "${CAL_LIMIT:-}" ]]; then
+            echo "WARNING: $* (CAL_LIMIT=${CAL_LIMIT} is set, so the job runs anyway; the tau it writes is unusable:" \
+                 "load_tau refuses it)"
+        else
+            die "$*"
+        fi
+    }
+    if ! git rev-parse -q --verify "refs/tags/${CAL_TAG}^{commit}" >/dev/null; then
+        cal_prereg_problem "tag ${CAL_TAG} not found in ${ROOT_DIR}. If it is on GitHub: git fetch --tags origin." \
+            "Otherwise register on the commit you run (in ${ROOT_DIR}): ${CAL_TAG_CMD}"
+    else
+        CAL_TAG_COMMIT="$(git rev-parse "${CAL_TAG}^{commit}")"
+        git merge-base --is-ancestor "${CAL_TAG}" HEAD || cal_prereg_problem "HEAD ($(git rev-parse HEAD)) does not" \
+            "contain the registration commit (tag ${CAL_TAG} = ${CAL_TAG_COMMIT}); run from a checkout whose HEAD" \
+            "contains it (git merge-base --is-ancestor ${CAL_TAG} HEAD must succeed)"
+        if ! git cat-file -e "${CAL_TAG}:${CAL_PREREG}" 2>/dev/null; then
+            cal_prereg_problem "${CAL_PREREG} is not in the tagged commit (tag ${CAL_TAG} = ${CAL_TAG_COMMIT}); commit" \
+                "the doc, then, before any calibration, move the tag: git tag -f -a ${CAL_TAG} -m" \
+                "\"AUTOGOV-cal registration: ${CAL_PREREG} at this commit\" HEAD && git push -f origin ${CAL_TAG}"
+        elif [[ ! -f "$CAL_PREREG" ]]; then
+            cal_prereg_problem "${CAL_PREREG} is missing from the working tree; restore it: git checkout ${CAL_TAG} -- ${CAL_PREREG}"
+        elif ! git diff --quiet "${CAL_TAG}" HEAD -- "$CAL_PREREG"; then
+            cal_prereg_problem "${CAL_PREREG} at HEAD differs from the registered version (tag ${CAL_TAG}); see it with" \
+                "git diff ${CAL_TAG} HEAD -- ${CAL_PREREG}; after the tag the doc changes only in its Deviations section," \
+                "on a new registration"
+        elif ! git diff --quiet HEAD -- "$CAL_PREREG"; then
+            cal_prereg_problem "${CAL_PREREG} has uncommitted changes; see them with git diff -- ${CAL_PREREG} and" \
+                "discard them with git checkout -- ${CAL_PREREG}"
+        else
+            echo "AUTOGOV-cal registration: tag ${CAL_TAG} = ${CAL_TAG_COMMIT}, ${CAL_PREREG} unchanged"
+        fi
+    fi
+    if [[ "$DIRTY" == "1" ]]; then  # load_tau refuses a tau.json whose calibration ran from a dirty tree
+        cal_prereg_problem "critic_cal: the working tree has uncommitted changes to tracked files, and load_tau" \
+            "refuses a tau calibrated from such a tree; commit or stash them (git status) first"
+    fi
 fi
 
 # ── Run configs: checked now, written just before the first cell or step runs ─
@@ -293,7 +369,7 @@ check_shared_config() {  # OUT_ROOT/RUN_CONFIG: the shared first line, then pref
     else
         queue_write shared "$f" "${SHARED_CONFIG}"$'\n' write
     fi
-    for j in memlog base shadows study2; do
+    for j in memlog base shadows study2 critic_cal; do
         has_job "$j" || continue
         line="$( { grep -E "^prefix_caching\.${j}=" "$f" 2>/dev/null || true; } | tail -n 1)"
         if [[ -z "$line" ]]; then
@@ -502,6 +578,7 @@ if [[ "$DRY_RUN" == "0" ]]; then
     [[ "$DIRTY" == "1" ]] && git diff HEAD --ignore-submodules=all > "${OUT_ROOT}/git_diff_${JOB_ID}.patch"
     {   # software and weights this job ran with
         echo "job=${JOB_ID} host=$(hostname) commit=${COMMIT} jobs=${JOB} prefix_caching=${PREFIX_CACHING}"
+        echo "vllm_port=${VLLM_PORT} vllm_port_mode=${VLLM_PORT_MODE}"
         nvidia-smi -L 2>/dev/null || true
         echo "model_snapshot=${LOCAL_SNAPSHOT}"
         echo "vllm_version=${LOCAL_VLLM}"
@@ -586,10 +663,29 @@ else
 fi
 # A chained job can land on a GPU or port the previous job is still releasing: wait for both, and retry
 # a failed start before giving up.
-wait_for_port() {
+set_port() {  # port: this job's server port everywhere it is used
     local i
+    VLLM_PORT="$1"
+    export ACE_LLM_BASE_URL="http://127.0.0.1:${VLLM_PORT}/v1"
+    for i in "${!VLLM_ARGS[@]}"; do
+        if [[ "${VLLM_ARGS[$i]}" == "--port" ]]; then VLLM_ARGS[$((i + 1))]="$VLLM_PORT"; fi
+    done
+}
+wait_for_port() {
+    local i old new
     for i in $(seq 1 40); do
         curl -fsS "http://127.0.0.1:${VLLM_PORT}/v1/models" >/dev/null 2>&1 || return 0
+        if [[ "$VLLM_PORT_MODE" == "auto" && "$PORT_RERESOLVED" == "0" ]]; then  # another job's server on this node
+            PORT_RERESOLVED=1
+            old="$VLLM_PORT"
+            new="$("$PYTHON" -m ace_harness.vllm_port --job_id "$SLURM_JOB_ID" --skip "$old")" \
+                || die "port ${old} is taken and VLLM_PORT=auto found no other free port"
+            [[ "$new" =~ ^[0-9]+$ ]] || die "ace_harness.vllm_port printed '${new}', not a port"
+            set_port "$new"
+            echo "port ${old} already answers (another server on this node?); VLLM_PORT=auto re-resolved to ${VLLM_PORT}"
+            echo "vllm_port_reresolved=${VLLM_PORT} (was ${old})" >> "${OUT_ROOT}/ENV_${JOB_ID}.txt"
+            continue
+        fi
         echo "port ${VLLM_PORT} still answers (a previous server shutting down?); waiting"
         sleep 15
     done
@@ -754,6 +850,7 @@ count_todo() {  # sysdir, system -> TODO = requested cells not finished
     done; done
 }
 SCOPE=(--runs "${RUN_LIST[@]}" --universes "${UNIVERSE_LIST[@]}")
+CAL_RC=0   # critic_cal's exit code: the job exits with it after the server has stopped
 
 echo "=========================================="
 echo "STAGE 1  jobs: ${JOB}   (job id ${JOB_ID})"
@@ -814,7 +911,7 @@ if (( SHARED_JOBS )); then
     need=0
     if has_job memlog; then count_todo memlog memory_only; (( TODO == 0 )) || need=1; fi
     if has_job base; then count_todo base baseline; (( TODO == 0 )) || need=1; fi
-    if has_job shadows || has_job study2; then need=1; fi
+    if has_job shadows || has_job study2 || has_job critic_cal; then need=1; fi
     if (( need )); then
         check_pilot_gate   # PREFIX_CACHING=off: stage1_pilot must have passed (after this job's pilot, if any)
         serve shared "$PREFIX_CACHING"
@@ -853,6 +950,23 @@ if (( SHARED_JOBS )); then
             --out "${OUT_ROOT}/study2"
         run "$PYTHON" -m research.study2.analyze_study2 "${OUT_ROOT}/study2"
     fi
+    if has_job critic_cal; then
+        echo "── critic_cal: tau of the rubric critic (research/docs/autogov_cal_prereg.md), round-1 proposals of" \
+             "debater, debater_stop and adap (no memory shown), caching off"
+        flush_writes shared
+        run env ACE_REQUEST_LOG_FULL="${ACE_REQUEST_LOG_FULL:-1}" "$PYTHON" -m research.stage1.calibrate_critic \
+            --campaign "$CAMPAIGN" --out "${OUT_ROOT}/critic_cal" --price_cache "$SNAP" "${SCOPE[@]}" --max_rounds 3 \
+            --prefix_caching "$PREFIX_CACHING" --vllm_log_prefix_caching "$SERVED_CACHING" \
+            ${CAL_LIMIT:+--limit "$CAL_LIMIT"} || CAL_RC=$?
+        case "$CAL_RC" in
+            0) if [[ "$DRY_RUN" == "0" ]]; then echo "critic_cal: ${OUT_ROOT}/critic_cal/tau.json is complete"; fi ;;
+            3) echo "ERROR: critic_cal: parse rate below 0.90; tau.json says status failed and has no tau" \
+                    "(${OUT_ROOT}/critic_cal/calibration.md)" >&2 ;;
+            4) echo "critic_cal: stopped by CAL_LIMIT or rows incomplete (${OUT_ROOT}/critic_cal/progress.json);" \
+                    "submit the same command again to continue" >&2 ;;
+            *) echo "ERROR: critic_cal failed (exit ${CAL_RC}); see the log above" >&2 ;;
+        esac
+    fi
     if (( need )); then stop_server shared "${OUT_ROOT}/vllm_metrics_${JOB_ID}_shared.txt"; fi
 fi
 
@@ -865,4 +979,5 @@ if (( CELL_JOBS )) && [[ "$DRY_RUN" == "0" ]] && compgen -G "${SNAP}/*.pkl" >/de
              "prefix_caching=${PREFIX_CACHING}" >> "${OUT_ROOT}/${run}/COMMIT"
     done
 fi
+(( CAL_RC == 0 )) || exit "$CAL_RC"
 echo "STAGE 1 jobs finished: ${JOB}"

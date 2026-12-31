@@ -58,7 +58,7 @@ def _shape(alloc, assets):
 
 def test_tables():
     assert set(C.SYSDIRS) == {"qwen", "react", "harness", "memory", "debater", "dual", "adap", "remo", "autogov",
-                              "debater_stop", "base", "memlog"}
+                              "debater_stop", "base", "memlog", "remo_cal", "autogov_cal"}
     label, kind, system = C.SYSDIRS["memory"]
     assert (label, kind, system) == ("HARNESS+MEMORY", "ace", "memory_only")
     assert C.SYSDIRS["harness"] == ("HARNESS", "react", "yesharnessgpt.py")

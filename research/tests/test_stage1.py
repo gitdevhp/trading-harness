@@ -32,6 +32,8 @@ from research.stage1 import shadows as SH
 from research.stage1 import summarize_base as SB
 
 SCRIPT = os.path.join(C.REPO_ROOT, "run_stage1.sh")
+CAL_PREREG = "research/docs/autogov_cal_prereg.md"
+CAL_TAG = "autogov-cal-prereg"
 FIXTURE_SYSTEMS = ("harness", "memory", "memlog", "base", "debater", "debater_stop")
 _ASSETS_RE = re.compile(r"Assets: \[([^\]]*)\]")
 
@@ -650,8 +652,9 @@ def _git(repo, *args):
 
 
 def make_standins(root):
-    """A checkout (git repo with ace_harness linked in and a committed
-    PREREG.md), a campaign whose ASSET_ORDER files are what
+    """A checkout (git repo with ace_harness linked in, a committed PREREG.md
+    tagged study2-prereg and a committed research/docs/autogov_cal_prereg.md
+    tagged autogov-cal-prereg), a campaign whose ASSET_ORDER files are what
     ace_harness/universes.py prints for seeds 0, 2, 3, with stand-in price
     files and their price_cache.sha256."""
     import hashlib
@@ -665,12 +668,16 @@ def make_standins(root):
         os.symlink(os.path.join(C.REPO_ROOT, "research", pkg), os.path.join(repo, "research", pkg))
     with open(os.path.join(repo, "research", "study2", "PREREG.md"), "w") as f:
         f.write("stand-in registration\n")
+    os.makedirs(os.path.join(repo, "research", "docs"))
+    with open(os.path.join(repo, CAL_PREREG), "w") as f:
+        f.write("stand-in AUTOGOV-cal registration\n")
     with open(os.path.join(repo, "README"), "w") as f:
         f.write("stand-in checkout\n")
     subprocess.run(["git", "init", "-q", repo], check=True)
-    _git(repo, "add", "README", "research/study2/PREREG.md")
+    _git(repo, "add", "README", "research/study2/PREREG.md", CAL_PREREG)
     _git(repo, "commit", "-q", "-m", "stand-in")
     _git(repo, "tag", "-a", "study2-prereg", "-m", "Study 2 registration")
+    _git(repo, "tag", "-a", CAL_TAG, "-m", "AUTOGOV-cal registration")
     camp = os.path.join(root, "campaign")
     cache = os.path.join(camp, "price_cache")
     os.makedirs(cache)
@@ -723,7 +730,8 @@ def _tree(path):
 
 
 def run_script(env_extra, bindir=None):
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("SLURM_", "ACE_", "PILOT_", "STAGE1_"))}
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith(("SLURM_", "ACE_", "PILOT_", "STAGE1_", "VLLM_", "CRITIC_", "CAL_"))}
     env.update(DRY_RUN="1", PYTHON=sys.executable, REQUIRE_CLEAN="0",
                STAGE1_HF_HOME=os.path.join(env_extra["OUT_ROOT"] + ".hf"))
     if bindir:
@@ -1044,6 +1052,172 @@ def test_run_stage1_dry_runs(tmp):
           f"{n_fail[0]} refusal paths stop it ({time.time() - t0:.0f}s)")
 
 
+def test_run_stage1_critic_cal(tmp):
+    """JOB=critic_cal: alone, caching off (a passed stage1_pilot), registered (tag autogov-cal-prereg with
+    research/docs/autogov_cal_prereg.md unchanged), the shared configs flushed before the calibrate command;
+    CAL_LIMIT; VLLM_PORT default, number, auto and invalid. Each failure stops before anything starts and
+    names the command that fixes it."""
+    from ace_harness import vllm_port
+    root = os.path.join(tmp, "cal")
+    repo, camp, bindir = make_standins(root)
+    out = os.path.join(root, "out")
+    pilot = os.path.join(root, "pilot_pass.json")
+    with open(pilot, "w") as f:
+        json.dump({"code": "off_only", "gate": "pass"}, f)
+    fake_vllm(bindir, with_flag=True)
+    base = {"ROOT_DIR": repo, "CAMPAIGN": camp, "OUT_ROOT": out, "JOB": "critic_cal", "PREFIX_CACHING": "off",
+            "PILOT_SUMMARY": pilot}
+    n_fail = [0]
+
+    def ok(env, *needles, absent=()):
+        rc, text = run_script({**base, **env}, bindir=bindir)
+        assert rc == 0, f"{env}: exit {rc}\n{text[-3000:]}"
+        for n in needles:
+            assert n in text, f"{env}: missing {n!r}\n{text[-3000:]}"
+        for n in absent:
+            assert n not in text, f"{env}: unexpected {n!r}\n{text[-3000:]}"
+        assert _tree(out) is None, "a dry run writes nothing"
+        return text
+
+    def fails(env, *needles):
+        n_fail[0] += 1
+        rc, text = run_script({**base, **env}, bindir=bindir)
+        assert rc != 0, f"{env}: expected a failure\n{text[-2000:]}"
+        for n in needles:
+            assert n in text, f"{env}: missing {n!r}\n{text[-2000:]}"
+        assert "research.stage1.calibrate_critic" not in text and "+ vllm serve" not in text, "stopped before serving"
+        assert _tree(out) is None
+        return text
+
+    def vllm_line(port):
+        return (f"+ vllm serve Qwen/Qwen2.5-32B-Instruct-AWQ --host 127.0.0.1 --port {port} --tensor-parallel-size 1 "
+                f"--max-model-len 32768 --gpu-memory-utilization 0.90 --enable-chunked-prefill "
+                f"--enable-auto-tool-choice --tool-call-parser hermes --no-enable-prefix-caching\n")
+
+    cal_cmd = (f"-m research.stage1.calibrate_critic --campaign {camp} --out {out}/critic_cal --price_cache "
+               f"{out}/price_cache --runs run1 run2 run3 --universes tech18 mag7 balanced15 sp30 diversified40 "
+               f"volatile25 --max_rounds 3 --prefix_caching off --vllm_log_prefix_caching unknown")
+    text = ok({}, "AUTOGOV-cal registration: tag autogov-cal-prereg = ", f"Gate stage1_pilot: {pilot} says pass",
+              vllm_line(8000), "+ env ACE_REQUEST_LOG_FULL=1 ", cal_cmd + "\n",
+              f"would write {out}/RUN_CONFIG", f"would append {out}/RUN_CONFIG: prefix_caching.critic_cal=off",
+              f"would write {out}/run1/RUN_CONFIG", f"would write {out}/run3/ASSET_ORDER",
+              absent=("--limit", "ace_harness.run_monthly", "WARNING: tag", "VLLM_PORT=auto"))
+    i_cmd = text.index("-m research.stage1.calibrate_critic")
+    assert text.index("Gate stage1_pilot") < text.index("+ vllm serve") < text.index(f"would write {out}/RUN_CONFIG") \
+        < text.index(f"would append {out}/RUN_CONFIG: prefix_caching.critic_cal=off") < i_cmd, \
+        "gate, server, then the shared configs (flush_writes shared), then the calibration"
+    assert sum("+ vllm serve" in ln for ln in text.splitlines()) == 1
+    ok({"CAL_LIMIT": "5"}, cal_cmd + " --limit 5\n")
+
+    # refusals, each before any server
+    fails({"PREFIX_CACHING": "on"}, "critic_cal: tau must be served deterministically (PREFIX_CACHING=off)")
+    fails({"JOB": "critic_cal base"}, "critic_cal runs alone")
+    fails({"JOB": "shadows critic_cal"}, "critic_cal runs alone")
+    fails({"PILOT_SUMMARY": ""}, "needs a passed stage1_pilot")
+    fails({"CAL_LIMIT": "x"}, "CAL_LIMIT must be a non-negative integer")
+
+    # ports: a number, auto (from the SLURM job id), invalid values
+    ok({"VLLM_PORT": "8123"}, vllm_line(8123), absent=("--port 8000",))
+    text = ok({"VLLM_PORT": "auto", "SLURM_JOB_ID": "1234567"}, "VLLM_PORT=auto: job 1234567 serves on port ")
+    port = int(re.search(r"VLLM_PORT=auto: job 1234567 serves on port (\d+)", text).group(1))
+    assert vllm_port.first_port("1234567") == 8267 and 8267 <= port < 8900, port
+    assert port == vllm_port.auto_port("1234567") and vllm_line(port) in text, port
+    fails({"VLLM_PORT": "auto"}, "VLLM_PORT=auto needs SLURM_JOB_ID")
+    fails({"VLLM_PORT": "abc"}, "VLLM_PORT must be auto or 1024-65535")
+    fails({"VLLM_PORT": "80"}, "VLLM_PORT must be auto or 1024-65535")
+    text = ok({"JOB": "base", "PREFIX_CACHING": "on", "PILOT_SUMMARY": ""}, vllm_line(8000)[:-len(" --no-enable-prefix-caching\n")] + "\n")
+
+    # the registration: every problem names its fix
+    doc = os.path.join(repo, CAL_PREREG)
+    with open(doc, "a") as f:
+        f.write("edited\n")
+    fails({}, f"{CAL_PREREG} has uncommitted changes", f"git checkout -- {CAL_PREREG}")
+    _git(repo, "commit", "-q", "-am", "edit the registration after the tag")
+    fails({}, "differs from the registered version (tag autogov-cal-prereg)", f"git diff {CAL_TAG} HEAD -- {CAL_PREREG}")
+    ok({"CAL_LIMIT": "2"}, "WARNING: ", "differs from the registered version", "the tau it writes is unusable",
+       cal_cmd + " --limit 2\n")
+    _git(repo, "tag", "-d", CAL_TAG)
+    text = fails({}, "tag autogov-cal-prereg not found", "git fetch --tags origin",
+                 'git tag -a autogov-cal-prereg -m "AUTOGOV-cal registration: research/docs/autogov_cal_prereg.md '
+                 'at this commit" HEAD && git push origin autogov-cal-prereg')
+    _git(repo, "rm", "-q", CAL_PREREG)
+    _git(repo, "commit", "-q", "-m", "drop the registration doc")
+    _git(repo, "tag", "-a", CAL_TAG, "-m", "AUTOGOV-cal registration")
+    fails({}, f"{CAL_PREREG} is not in the tagged commit", f"git push -f origin {CAL_TAG}")
+    _git(repo, "checkout", "-q", "HEAD~1", "--", CAL_PREREG)
+    _git(repo, "commit", "-q", "-m", "restore the registration doc")
+    _git(repo, "tag", "-f", "-a", CAL_TAG, "-m", "AUTOGOV-cal registration")
+    ok({}, "AUTOGOV-cal registration: tag autogov-cal-prereg = ", cal_cmd + "\n")
+    # a real (not dry) run: the VLLM_PORT the job was given never reaches vLLM's environment (vLLM reads it as
+    # its internal base port); this vllm stand-in records it and lists no caching flag, so the job stops there
+    bin2 = os.path.join(root, "bin2")
+    os.makedirs(bin2)
+    with open(os.path.join(bin2, "module"), "w") as f:
+        f.write("#!/usr/bin/env bash\nexit 0\n")
+    seen_env = os.path.join(root, "vllm_env.txt")
+    with open(os.path.join(bin2, "vllm"), "w") as f:
+        f.write(f"#!/usr/bin/env bash\necho \"VLLM_PORT=${{VLLM_PORT-unset}}\" >> {seen_env}\n"
+                "if [[ \"$1\" == serve && \"$2\" == --help* ]]; then echo '  --max-model-len'; exit 0; fi\nexit 3\n")
+    for name in ("module", "vllm"):
+        os.chmod(os.path.join(bin2, name), 0o755)
+    os.makedirs(os.path.join(repo, "ReAct", "venv", "bin"))
+    open(os.path.join(repo, "ReAct", "venv", "bin", "activate"), "w").close()
+    real_out = os.path.join(root, "out_real")
+    rc, text = run_script({**base, "OUT_ROOT": real_out, "DRY_RUN": "0", "HOME": os.path.join(root, "home"),
+                           "VLLM_PORT": "auto", "SLURM_JOB_ID": "1234567"}, bindir=bin2)
+    assert rc != 0 and "lists none of: --no-enable-prefix-caching" in text, text[-2000:]
+    seen = open(seen_env).read().split()
+    assert seen and set(seen) == {"VLLM_PORT=unset"}, seen   # vllm --version and serve --help, all without it
+    assert not os.path.exists(os.path.join(real_out, "RUN_CONFIG")), "a job that stopped early locks nothing"
+    assert f"vllm_port={port} vllm_port_mode=auto" in open(next(
+        os.path.join(real_out, n) for n in os.listdir(real_out) if n.startswith("ENV_"))).read()
+    # a real run that serves: VLLM_PORT=auto finds its port answering (another server on the node), re-resolves
+    # once with --skip, and serves there (stand-ins: curl answers on the taken port and wherever the fake vllm
+    # serves; the calibration then fails on the stand-in campaign, which has no cells: exit 1, server stopped)
+    taken = vllm_port.auto_port("1234567")
+    marks = os.path.join(root, "marks")
+    os.makedirs(marks)
+    bin3 = os.path.join(root, "bin3")
+    os.makedirs(bin3)
+    shutil.copy(os.path.join(bin2, "module"), os.path.join(bin3, "module"))
+    with open(os.path.join(bin3, "curl"), "w") as f:
+        f.write("#!/usr/bin/env bash\nurl=''; for a in \"$@\"; do case \"$a\" in http*) url=\"$a\";; esac; done\n"
+                "port=\"${url#http://127.0.0.1:}\"; port=\"${port%%/*}\"\n"
+                f"if [[ \"$port\" == {taken} || -f {marks}/serving_$port ]]; then\n"
+                "  if [[ \"$url\" == */metrics ]]; then echo 'vllm:prefix_cache_hits_total 0';\n"
+                "  else echo '{\"data\": [{\"id\": \"Qwen/Qwen2.5-32B-Instruct-AWQ\"}]}'; fi; exit 0\nfi\nexit 7\n")
+    with open(os.path.join(bin3, "vllm"), "w") as f:
+        f.write("#!/usr/bin/env bash\n"
+                "if [[ \"$1\" == serve && \"$2\" == --help* ]]; then echo '  --no-enable-prefix-caching'; exit 0; fi\n"
+                "if [[ \"$1\" == serve ]]; then\n"
+                "  port=''; prev=''; for a in \"$@\"; do [[ \"$prev\" == --port ]] && port=\"$a\"; prev=\"$a\"; done\n"
+                f"  echo \"port=$port VLLM_PORT=${{VLLM_PORT-unset}} args=$*\" > {marks}/served.txt\n"
+                f"  touch {marks}/serving_$port\n"
+                "  echo 'INFO non-default args: enable_prefix_caching=False'\n  exec sleep 600\nfi\nexit 0\n")
+    for name in ("curl", "vllm"):
+        os.chmod(os.path.join(bin3, name), 0o755)
+    served_out = os.path.join(root, "out_served")
+    rc, text = run_script({**base, "OUT_ROOT": served_out, "DRY_RUN": "0", "HOME": os.path.join(root, "home"),
+                           "VLLM_PORT": "auto", "SLURM_JOB_ID": "1234567"}, bindir=bin3)
+    served = open(os.path.join(marks, "served.txt")).read().split()
+    new_port = int(served[0].split("=")[1])
+    assert rc == 1 and f"VLLM_PORT=auto: job 1234567 serves on port {taken}" in text, text[-3000:]
+    assert f"port {taken} already answers" in text and f"re-resolved to {new_port}" in text, text[-3000:]
+    assert new_port != taken and served[1] == "VLLM_PORT=unset" and "--no-enable-prefix-caching" in served
+    assert "vLLM online: Qwen/Qwen2.5-32B-Instruct-AWQ (enable_prefix_caching=False" in text, text[-3000:]
+    assert "--prefix_caching off --vllm_log_prefix_caching False" in text and "critic_cal failed (exit 1)" in text
+    env_file = next(os.path.join(served_out, n) for n in os.listdir(served_out) if n.startswith("ENV_"))
+    assert f"vllm_port_reresolved={new_port} (was {taken})" in open(env_file).read()
+    assert os.path.exists(os.path.join(served_out, "RUN_CONFIG")) and "STAGE 1 jobs finished" not in text
+    with open(os.path.join(repo, "README"), "a") as f:   # REQUIRE_CLEAN=0 (run_script): critic_cal still refuses
+        f.write("edit\n")
+    fails({}, "critic_cal: the working tree has uncommitted changes", "commit or stash them")
+    _git(repo, "checkout", "--", "README")
+    ok({}, cal_cmd + "\n")
+    print(f"[run_stage1.sh] JOB=critic_cal: alone, caching off, registered, configs flushed before the calibrate "
+          f"command; CAL_LIMIT; VLLM_PORT default/number/auto ({port}); {n_fail[0]} refusal paths name their fix")
+
+
 # ---------------------------------------------------------------------------
 
 def main():
@@ -1077,6 +1251,7 @@ def main():
         test_summarize_base(st, fx)
         test_determinism_real_cells(fx, tmp)
         test_run_stage1_dry_runs(tmp)
+        test_run_stage1_critic_cal(tmp)
     print(f"ALL research.stage1 TESTS PASSED ({time.time() - t0:.0f}s)")
 
 

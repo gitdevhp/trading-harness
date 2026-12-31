@@ -474,3 +474,98 @@ class ConvictionHarness:
         if total <= 0:
             return {a: 0.0 for a in u.anon_universe} | {"CASH": 100.0}
         return {k: round(v / total * 100.0, 6) for k, v in clean.items()}
+
+    def explain(self, raw_allocs: dict, current_date: str) -> dict:
+        """Read-only decomposition of apply() for display. Never mutates self.
+        executed is apply()'s own output (the authority); the rest re-derives steps 1-4.
+
+        Used only by the calibrated critic (critic_cal.py); apply() is not
+        changed and no existing path calls this. Every value is Python-native
+        (bool/int/float/str/dict/None), so json.dumps(default=float) can never
+        turn a numpy bool into 1.0.
+          scores / multiplier: every asset's step-1 score and (1 + score) x tilt
+          overlay_total_pct:   sum of the asset weights after steps 1-2
+          est_vol:             step-3 annualised volatility estimate (fraction);
+                               None when the step-2 total is 0 (step 3 skipped)
+          vol_binds/vol_scale: whether step 3 scaled, and by how much (1.0 if not)
+          breadth_*:           step 4's count, ratio and multiplier
+          pre_cash_total_pct:  sum of the asset weights after step 4
+          capped_at_100:       step 5 scaled the asset weights down to 100%"""
+        executed = self.apply(raw_allocs, current_date)
+        u = self.universe
+        asof = _asof(u, current_date)
+        assets = list(u.anon_universe)
+        weights = {a: float(raw_allocs.get(a, 0.0)) for a in assets}
+
+        # Step 1 (same arithmetic as apply()).
+        scores = {}
+        for asset in assets:
+            closes = u.data_cache[asset].loc[:asof]["Close"]
+            cp = float(closes.iloc[-1])
+            m20  = cp / float(closes.iloc[-20])  - 1.0 if len(closes) >= 21  else 0.0
+            m60  = cp / float(closes.iloc[-60])  - 1.0 if len(closes) >= 61  else 0.0
+            m120 = cp / float(closes.iloc[-120]) - 1.0 if len(closes) >= 121 else 0.0
+            composite = 0.20 * m20 + 0.30 * m60 + 0.50 * m120
+            sma50  = float(closes.tail(50).mean())  if len(closes) >= 50  else cp
+            sma200 = float(closes.tail(200).mean()) if len(closes) >= 200 else cp
+            trend = (cp / max(sma50, 1e-9) - 1.0) + (sma50 / max(sma200, 1e-9) - 1.0)
+            scores[asset] = float(np.clip(0.6 * composite + 0.4 * trend, -0.55, 0.80))
+
+        # Step 2: rank tilt; the per-asset weights are computed in apply()'s order.
+        ranked = sorted(assets, key=lambda a: scores.get(a, 0.0), reverse=True)
+        n = len(ranked)
+        tilt = {asset: 1.0 + 0.28 * (0.5 - i / max(n - 1, 1)) for i, asset in enumerate(ranked)}
+        step2 = {}
+        for asset in assets:
+            w = weights[asset]
+            if w > 0:
+                w *= (1.0 + scores[asset])
+            step2[asset] = max(0.0, w * tilt[asset])
+        multiplier = {a: float((1.0 + scores[a]) * tilt[a]) for a in assets}
+
+        # Step 3: vol targeting.
+        vec = np.array([step2[a] for a in assets], dtype=float)
+        overlay_total = float(vec.sum())
+        est_vol, vol_binds, vol_scale = None, False, 1.0
+        if vec.sum() > 0:
+            returns = {a: u.data_cache[a].loc[:asof]["Close"].pct_change().dropna() for a in assets}
+            ret_df = pd.DataFrame(returns).tail(126).fillna(0.0)
+            est_vol = float(self._portfolio_vol(vec / 100.0, ret_df))
+            vol_binds = bool(est_vol > self.params["max_vol"])
+            if vol_binds:
+                vol_scale = float(self.params["target_vol"] / est_vol)
+                vec = vec * (self.params["target_vol"] / est_vol)
+        step3 = {a: float(vec[i]) for i, a in enumerate(assets)}
+
+        # Step 4: breadth.
+        above_200 = 0
+        for asset in assets:
+            closes = u.data_cache[asset].loc[:asof]["Close"]
+            cp = float(closes.iloc[-1])
+            sma200 = float(closes.tail(200).mean()) if len(closes) >= 200 else cp
+            above_200 += int(cp >= sma200)
+        ratio = above_200 / len(assets)
+        breadth_multiplier = (
+            1.15 if ratio >= 0.70 else
+            1.07 if ratio >= 0.55 else
+            1.00 if ratio >= 0.40 else
+            0.60 if ratio >= 0.20 else
+            self.params["breadth_min_multiplier"]
+        )
+        pre_cash_total = sum(v * breadth_multiplier for v in step3.values())
+
+        return {
+            "executed": executed,
+            "scores": scores,
+            "multiplier": multiplier,
+            "overlay_total_pct": overlay_total,
+            "est_vol": est_vol,
+            "vol_binds": vol_binds,
+            "vol_scale": vol_scale,
+            "breadth_above": int(above_200),
+            "breadth_n": int(len(assets)),
+            "breadth_ratio": float(ratio),
+            "breadth_multiplier": float(breadth_multiplier),
+            "pre_cash_total_pct": float(pre_cash_total),
+            "capped_at_100": bool(pre_cash_total > 100.0),
+        }

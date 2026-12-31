@@ -45,7 +45,7 @@ _CHOICES = {
     "stage_min_confidence": tuple(_CONF_RANK),
     "exposure_mode": ("evidence_gated", "all"),
     "freeze_mode": ("window_probe", "off"),
-    "demand_signal": ("gsto", "adds"),
+    "demand_signal": ("gsto", "adds", "admitted"),
 }
 
 
@@ -89,14 +89,27 @@ PRESETS = {
     # exact re-implementations, used by the equivalence tests
     "debater_equiv": dict(memory="off", freeze_mode="off", **_OFF_CONTROL),
     "dual_equiv": dict(storage_mode="immediate_all", exposure_mode="all", freeze_mode="off", **_OFF_CONTROL),
-    # faithful ReMo Algorithm 1: consolidate a task's lessons only if admitted
+    # ReMo Algorithm 1 for the critic's lessons: a task's critic lessons are
+    # consolidated only if the task is admitted. The monthly Reflector's lessons
+    # are consolidated every month after the first, admitted or not (autogov_v2.py block B),
+    # so admission governs only part of what is written to memory.
     "remo": dict(storage_mode="immediate_admitted", exposure_mode="all", freeze_mode="off", **_OFF_CONTROL),
-    # faithful AutoGovern (the peer's Algorithm 2): critic g_ref stop; consolidate
-    # iff admitted AND g_sto AND not frozen; sliding-window freeze with probes;
-    # every attempt reviewed; all memory shown. 'v2' = this + outcome grounding.
+    # AutoGovern (the peer's Algorithm 2) for the critic's lessons: critic g_ref
+    # stop; critic lessons consolidated iff admitted AND g_sto AND not frozen;
+    # sliding-window freeze with probes; every attempt reviewed; all memory shown.
+    # The Reflector's lessons are consolidated in every month after the first that
+    # is not frozen, outside admission and g_sto (block B). Freeze demand ('gsto') counts the
+    # store flag of every parsed review, rejected rounds included (block G).
+    # 'v2' = this + outcome grounding.
     "autogov": dict(storage_mode="admitted_gsto", exposure_mode="all", skip_terminal_review=False,
                     convergence_eps_pp=0.0),
 }
+# AUTOGOV-cal (opt-in, run_monthly --systems autogov_cal): the autogov preset
+# with the peer's MemoryCheck/Probe demand (Appendix "Additional Implementation
+# Details"): only admitted tasks enter the window, d = g_sto OR cites(rho, M),
+# and a probe reopens only if the probe task is admitted AND g_sto. A separate
+# entry, so every existing preset's config_hash is unchanged.
+PRESETS["autogov_cal"] = dict(PRESETS["autogov"], demand_signal="admitted")
 
 
 def make_config(preset="v2", overrides=None, **fixed) -> GovernanceConfig:

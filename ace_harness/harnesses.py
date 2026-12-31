@@ -432,8 +432,9 @@ def make_dual_permanent(universe, solver, debater, consolidator, memory, memory_
         # now gate consolidation on admitted=True, matching policy.memory_decision()).
         admitted = review["verdict"] == "accept"
         # g_sto: critic's per-episode store decision (Algorithm 2 / AdaReMo).
-        # Defaults True so ReMo-mode behavior (Algorithm 1: always consolidate if
-        # admitted) is preserved when the model doesn't return this field.
+        # Debater.intra_task_review always returns should_store, as the legacy
+        # bool(parsed.get("should_store", False)): a missing field is False and the
+        # string "false" is True (agents.py). The True default here is never used.
         should_store = review.get("should_store", True)
 
         if admitted:

@@ -50,6 +50,9 @@ SYSDIRS = {
     # Stage 1
     "base": SysDir("BASE", "ace", "baseline"),
     "memlog": SysDir("HARNESS+MEMORY (logged rerun)", "ace", "memory_only"),
+    # calibrated rubric critic, opt-in (research/docs/autogov_cal_prereg.md)
+    "remo_cal": SysDir("REMO-CAL", "ace", "remo_cal"),
+    "autogov_cal": SysDir("AUTOGOV-CAL", "ace", "autogov_cal"),
 }
 CAMPAIGN_SYSDIRS = ("qwen", "react", "harness", "memory", "debater", "dual", "adap", "remo", "autogov",
                     "debater_stop")

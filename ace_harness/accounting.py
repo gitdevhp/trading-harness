@@ -233,7 +233,9 @@ def wrap_with_decision_log(decision_fn, log_path, universe, risk_harness=None):
     (lessons in, llm_call, raw ops, apply_delta_ops result; llm_call is False
     for an empty lesson list, which sends no request) and the RiskTuner's
     deltas. Reviewed rounds carry the full lesson list and the untruncated
-    feedback. dual_session rounds also carry the per-round "playbook".
+    feedback, and a calibrated critic's review (critic_cal) its "rubric" block
+    (scores, total, accept, signals, view). dual_session rounds also carry the
+    per-round "playbook".
 
     With universe.info_lag > 0, portfolio_value / pre_weights stay at the
     execution close; info_date, info_portfolio_value and info_pre_weights
@@ -268,6 +270,8 @@ def wrap_with_decision_log(decision_fn, log_path, universe, risk_harness=None):
                 entry["feedback"] = str(review.get("feedback") or "")[:300]
                 entry["lessons"] = list(review.get("lessons") or [])
                 entry["feedback_full"] = str(review.get("feedback") or "")
+                if "rubric" in review:  # calibrated critic (critic_cal): its scores and signals
+                    entry["rubric"] = review["rubric"]
             if stateless and alloc:
                 entry["harnessed"] = risk_harness.apply(alloc, current_date, portfolio_state["portfolio_value"])
             rounds.append(entry)

@@ -47,6 +47,7 @@ Shown absolute returns, as in production, the judge could not tell true from fal
 
 In the terms of Section~\ref{sec:autogov-bridge}, the benefit term $\mathbb{E}[\Delta R \mid s,a]$ was indistinguishable from zero or negative in 2024, while every self-improving system used 2.5 to 8.5 times as many tokens as a single attempt (BASE).
 AutoGovern's stop, storage and freeze almost never engaged, so AUTOGOV behaved as REMO, with as many critic reviews and solver calls (590 and 1{,}770); this test therefore probes the premise of governance and the critic signals it relies on, and it does not exercise AutoGovern's controller.
+Our port of the critic also differed from the published one in ways that may have kept those signals quiet, among them that it never saw its previous round's critique (Appendix~\ref{app:fin-limits}).
 Governing self-improvement in such domains needs a signal that verifies marginal value, such as a backtest of each lesson before it is stored (Appendix~\ref{app:fin-future}), although 11 decision months cannot rule out per-decision gains up to the upper end of the refinement interval (0.74\,pp/month).
 
 \begin{table}[t]

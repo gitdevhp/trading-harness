@@ -177,6 +177,17 @@ def make_autogover_v2(universe, solver, debater, consolidator, memory, memory_pa
             parsed_reviews = [rv for rv in reviewed if rv["parse_ok"]]
             # no parseable critic review this task (e.g. max_rounds=1): no information
             demand = int(any(rv["store_signal"] for rv in parsed_reviews)) if parsed_reviews else None
+        elif cfg.demand_signal == "admitted":
+            # the peer's MemoryCheck/Probe (AUTOGOV-cal): only admitted tasks enter the
+            # window (None: not recorded); d = g_sto OR cites(rho, M) of the accepted
+            # review; a probe reopens only if admitted AND g_sto (cites alone never does)
+            if not admitted:
+                demand = None
+            else:
+                acc = reviewed[-1]
+                g_sto = bool(acc.get("store_signal"))
+                cites = bool(acc.get("cites_memory"))
+                demand = int(g_sto) if mode == "probe" else int(g_sto or cites)
         else:
             demand = int(gov["n_new_bullets"] > 0)
         transition = freeze.end_task(mode, demand, gov["slow_loop"]) if freeze else None

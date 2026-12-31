@@ -627,6 +627,11 @@ The universes were chosen by hand (NVDA is in all six), so their composition may
 Finally, our ReMo and AutoGovern are ports to a monthly stream without a verifier.
 The critic's acceptance stands in for a correctness verdict, the freeze counts months instead of a window of admitted tasks, and the monthly reflection writes memory outside the storage rules.
 A different port could govern differently, but its critic would still have no reference answer to check against.
+An audit of the code after the runs found three further differences from the published method that bear on why its signals stayed quiet.
+The critic's prompt described a harness with position caps and drawdown limits, which ours does not have.
+The critic was not shown its own critique from the previous round, on which the published refinement stop depends.
+Its refine flag also defaulted to true, whereas the published prompt sets it to true only when one concrete correction can be stated.
+The low accept rate and the idle controller therefore reflect our port as well as the missing verifier.
 
 \subsection{Future work}
 \label{app:fin-future}

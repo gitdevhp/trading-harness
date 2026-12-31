@@ -279,3 +279,262 @@ with `scp -r`) and commit and push it from there.
 - The ReAct scripts (QWEN, REACT, HARNESS) have no info-lag option.
 - A concurrency pilot (one cell alone vs alongside 3 others). It is not run,
   so by rule stage1_pilot nothing is served concurrently.
+
+## 8. AUTOGOV-cal and REMO-cal: the tau calibration, then the arms
+
+Background: `research/docs/autogov_cal_prereg.md` (the registration: critic,
+tau rule, calibration set, run set, cut order, registered analysis),
+`research/stage1/calibrate_critic.py`, and the headers of `run_stage1.sh` and
+`run_run1_refresh.sh`. Deadline: every GPU run finished by Jan 2-3.
+
+Cluster facts this section relies on: the partition `interactive-gpu` allows at
+most 24 h per job, and both scripts ask for `--time=24:00:00`. The checkout is
+`/users/2/cai00317/trading-harness` (`$M` below), its venv is `ReAct/venv`.
+Your earlier nocache submissions were refused ("Requested time limit is
+invalid") because that checkout was at 2f11b92; the 24 h limit came in
+8360f64, so pull before submitting anything (8.1). Your shell is zsh: the code
+blocks below have no comment lines and no loop that relies on word splitting,
+so they paste as they are (zsh does not treat `#` as a comment at the prompt
+unless `setopt interactivecomments` is on). Cell names are written `${u}:remo_cal`,
+with braces: in zsh an unbraced `$u:r...` or `$u:a...` applies the `:r` / `:a`
+modifier (`"$u:remo_cal"` becomes `tech18emo_cal`, `"$u:autogov_cal"` an
+absolute path), and the script then refuses the cell. `$u:$s` is safe.
+
+Rules for this section, on top of the ones at the top of this file:
+
+- The calibrated arms run from a separate worktree `$W`; the nocache chain
+  keeps running from `$M`. Outputs go under `$M` as untracked directories
+  (safe: the dirty check ignores untracked files), so removing `$W` loses
+  nothing.
+- Pass `ROOT_DIR` inline on each command; never `export` it.
+- Never update `$M` or `$W` (pull, checkout, edit) while one of their jobs is
+  queued or running: Python is read when a job starts, and `RUN_CONFIG`
+  records the commit.
+- After the tag (8.3) nothing in the registration changes. A deviation is
+  logged as a dated entry in the prereg doc's "Deviations" section.
+- Blind monitoring until every arm has finished: look only at completeness,
+  parse failures, truncations, crashes and tokens.
+- The cal jobs use `VLLM_PORT=auto` (a port 8100-8899 from the job id), so they
+  do not collide with the nocache chain's port 8000. Whether two GPU jobs may
+  run at once is a QOS question (8.4).
+
+### 8.1 The nocache chain (if it is not submitted yet), from `$M`
+
+```
+M=/users/2/cai00317/trading-harness
+W=/users/2/cai00317/trading-harness-cal
+B=claude/adoring-thompson-rqygpz
+cd $M
+squeue -u $USER
+git status --short
+git pull --ff-only origin $B
+git log -1 --format='%H %cI'
+mkdir -p log
+C=$M/campaign_2024_nocache
+mkdir -p $C && cp -rn campaign_2024/price_cache $C/
+CELLS=""; for u in tech18 mag7 balanced15 sp30 diversified40 volatile25; do for s in debater debater_stop dual adap; do CELLS+="$u:$s "; done; done
+j1=$(OUT_ROOT=$C RUN_LABEL=run1 LABEL_SEED=0 PREFIX_CACHING=off ONLY="$CELLS" sbatch --parsable run_run1_refresh.sh); echo $j1
+j2=$(OUT_ROOT=$C RUN_LABEL=run2 LABEL_SEED=2 PREFIX_CACHING=off ONLY="$CELLS" sbatch --parsable --dependency=afterany:${j1%%;*} run_run1_refresh.sh); echo $j2
+j3=$(OUT_ROOT=$C RUN_LABEL=run3 LABEL_SEED=3 PREFIX_CACHING=off ONLY="$CELLS" sbatch --parsable --dependency=afterany:${j2%%;*} run_run1_refresh.sh); echo $j3
+```
+
+`squeue` must list no job that uses `$M`, and `git status --short` must show
+no ` M` line before the pull. `sbatch: error: Setting account: mhong` is an
+information line; if `echo $j1` prints no job id, the submission failed: stop
+and send the message. From here on, do not touch `$M`'s files until `$j3` has
+finished (the worktree and fetch commands below change neither `$M`'s HEAD nor
+its files).
+
+### 8.2 Worktree and CPU checks (about 20 minutes)
+
+```
+cd $M && git fetch origin && git fetch --tags origin
+git worktree add $W origin/$B
+cd $W
+ln -s $M/ReAct/venv ReAct/venv
+mkdir -p log
+git status --porcelain --untracked-files=no
+source ReAct/venv/bin/activate
+python -m ace_harness.tests.test_core && python -m ace_harness.tests.test_v2 && python -m ace_harness.tests.test_protocol
+python -m ace_harness.tests.test_critic_cal && python -m ace_harness.tests.test_cal_wiring
+python -m research.tests.test_common && python -m research.tests.test_stage1 && python -m research.tests.test_critic_calibration
+python -m research.stage1.calibrate_critic --campaign $M/campaign_2024 --price_cache $M/campaign_2024/price_cache --out $M/critic_cal_check --check_only
+python -c "import json,sys; d=json.load(open(sys.argv[1])); print(d['ok'], d['n_selected'], d['counts']['by_sysdir'])" $M/critic_cal_check/check.json
+python -m ace_harness.critic_cal template-sha
+grep '^template_sha256:' research/docs/autogov_cal_prereg.md
+python -m research.stage1.audit_critic_2024 --campaign $M/campaign_2024 --out $M/audit_critic_2024.md
+```
+
+What each must show:
+- `git status --porcelain --untracked-files=no` prints nothing.
+- Every test suite ends with its `PASSED` line.
+- The `--check_only` pass makes no LLM call; it prints `all checks pass` and
+  about 549 records selected; the `python -c` line prints `True`, the number
+  selected (about 549) and `{'debater': 198, 'debater_stop': 198, 'adap': ...}`
+  (adap about 153).
+  Any `FAILED` line: stop and send `$M/critic_cal_check/check.json`.
+- The two `template_sha256:` lines are identical.
+
+If `git worktree add` says `$W` already exists, it is from an earlier attempt:
+if no job runs from it, remove it with `git worktree remove --force $W` (from
+`$M`) and repeat.
+
+### 8.3 Registration (you make and push the tag; it must be on the commit you run)
+
+```
+cd $W
+git tag -a autogov-cal-prereg -m "AUTOGOV-cal registration: research/docs/autogov_cal_prereg.md at this commit" HEAD
+git push origin autogov-cal-prereg
+git tag -l autogov-cal-prereg
+git merge-base --is-ancestor autogov-cal-prereg HEAD && echo registered
+PILOT=$M/stage1_2024/determinism/report_summary.json
+python -c "import json,sys; print(json.load(open(sys.argv[1]))['gate'])" $PILOT
+```
+
+The last line must print `pass` (the stage1_pilot gate that allows serving
+with prefix caching off). If `git push` fails, the local tag is enough for the
+job (the worktree shares `$M`'s tags); say so when you send results back. If
+the calibration job later stops with "tag autogov-cal-prereg not found" or
+"differs from the registered version", its message names the command that
+fixes it.
+
+### 8.4 Can two GPU jobs run at once?
+
+```
+scontrol show partition interactive-gpu | grep -Eo 'MaxTime=[^ ]+|QoS=[^ ]+'
+sacctmgr -nP show assoc user=$USER format=account,partition,qos,maxjobs,grptres
+sacctmgr -nP show qos format=name,maxjobspu,maxtrespu,maxwall
+```
+
+If two or more GPU jobs per user may run, use the "parallel" lines below: the
+calibration starts at once and the three arm jobs run side by side after it.
+If only one may run, use the "one job at a time" lines: everything is chained
+after the nocache chain's last job `$j3`. That is feasible for Jan 2-3 only if
+the nocache chain starts by about Dec 31 00:00 UTC; otherwise follow the cut
+order (8.8).
+
+### 8.5 Calibration (about 3-4 h on one GPU)
+
+Check the command first (nothing is started or written):
+
+```
+cd $W
+DRY_RUN=1 JOB=critic_cal ROOT_DIR=$W CAMPAIGN=$M/campaign_2024 OUT_ROOT=$M/critic_cal_2024 PILOT_SUMMARY=$PILOT PREFIX_CACHING=off VLLM_PORT=auto SLURM_JOB_ID=1 bash run_stage1.sh
+```
+
+It must end with a `+ env ACE_REQUEST_LOG_FULL=1 python -m
+research.stage1.calibrate_critic ...` line after the `would write` lines. Then
+submit one of:
+
+Parallel:
+```
+jcal=$(JOB=critic_cal ROOT_DIR=$W CAMPAIGN=$M/campaign_2024 OUT_ROOT=$M/critic_cal_2024 PILOT_SUMMARY=$PILOT PREFIX_CACHING=off VLLM_PORT=auto sbatch --parsable run_stage1.sh); echo $jcal
+```
+
+One job at a time:
+```
+jcal=$(JOB=critic_cal ROOT_DIR=$W CAMPAIGN=$M/campaign_2024 OUT_ROOT=$M/critic_cal_2024 PILOT_SUMMARY=$PILOT PREFIX_CACHING=off VLLM_PORT=auto sbatch --parsable --dependency=afterany:${j3%%;*} run_stage1.sh); echo $jcal
+```
+
+When it has finished:
+
+```
+cat $M/critic_cal_2024/critic_cal/calibration.md
+python -m ace_harness.critic_cal check-tau $M/critic_cal_2024/critic_cal/tau.json --max_rounds 3
+```
+
+`check-tau` must print `ok tau=...`. The job's exit code says what happened:
+0 tau.json is complete; 3 fewer than 90% of the replies parsed (status
+"failed", no tau; the arms cannot run: send the report back, do not retune);
+4 the rows are incomplete, for example after the time limit: submit the same
+`jcal=...` line again, it resumes from the stored rows (a resume with another
+commit, caching setting or selection is refused). Do not run a GPU smoke test
+(`CAL_LIMIT`) before the tag; the `--check_only` pass in 8.2 replaces it.
+
+### 8.6 The calibrated arms (about 4-6 h per run job)
+
+```
+cd $W
+CAL=$M/campaign_2024_cal
+mkdir -p $CAL && cp -rn $M/campaign_2024/price_cache $CAL/
+TAU=$M/critic_cal_2024/critic_cal/tau.json
+CELLS=""; for u in tech18 mag7 balanced15 sp30 diversified40 volatile25; do CELLS+="${u}:autogov_cal ${u}:remo_cal "; done
+DRY_RUN=1 ROOT_DIR=$W OUT_ROOT=$CAL RUN_LABEL=run1 LABEL_SEED=0 PREFIX_CACHING=off VLLM_PORT=auto SLURM_JOB_ID=1 CRITIC_TAU_FILE=$TAU ONLY="$CELLS" bash run_run1_refresh.sh
+```
+
+The dry run prints the 12 cell commands (each with `--critic_tau_file` and
+`--log_requests`) and the `vllm serve ... --port N` line; before the
+calibration has finished, the tau check is a WARNING. Then submit one group:
+
+Parallel:
+```
+ja1=$(ROOT_DIR=$W OUT_ROOT=$CAL RUN_LABEL=run1 LABEL_SEED=0 PREFIX_CACHING=off VLLM_PORT=auto CRITIC_TAU_FILE=$TAU ONLY="$CELLS" sbatch --parsable --dependency=afterok:${jcal%%;*} run_run1_refresh.sh); echo $ja1
+ja2=$(ROOT_DIR=$W OUT_ROOT=$CAL RUN_LABEL=run2 LABEL_SEED=2 PREFIX_CACHING=off VLLM_PORT=auto CRITIC_TAU_FILE=$TAU ONLY="$CELLS" sbatch --parsable --dependency=afterok:${jcal%%;*} run_run1_refresh.sh); echo $ja2
+ja3=$(ROOT_DIR=$W OUT_ROOT=$CAL RUN_LABEL=run3 LABEL_SEED=3 PREFIX_CACHING=off VLLM_PORT=auto CRITIC_TAU_FILE=$TAU ONLY="$CELLS" sbatch --parsable --dependency=afterok:${jcal%%;*} run_run1_refresh.sh); echo $ja3
+```
+
+One job at a time:
+```
+ja1=$(ROOT_DIR=$W OUT_ROOT=$CAL RUN_LABEL=run1 LABEL_SEED=0 PREFIX_CACHING=off VLLM_PORT=auto CRITIC_TAU_FILE=$TAU ONLY="$CELLS" sbatch --parsable --dependency=afterok:${jcal%%;*} run_run1_refresh.sh); echo $ja1
+ja2=$(ROOT_DIR=$W OUT_ROOT=$CAL RUN_LABEL=run2 LABEL_SEED=2 PREFIX_CACHING=off VLLM_PORT=auto CRITIC_TAU_FILE=$TAU ONLY="$CELLS" sbatch --parsable --dependency=afterok:${jcal%%;*},afterany:${ja1%%;*} run_run1_refresh.sh); echo $ja2
+ja3=$(ROOT_DIR=$W OUT_ROOT=$CAL RUN_LABEL=run3 LABEL_SEED=3 PREFIX_CACHING=off VLLM_PORT=auto CRITIC_TAU_FILE=$TAU ONLY="$CELLS" sbatch --parsable --dependency=afterok:${jcal%%;*},afterany:${ja2%%;*} run_run1_refresh.sh); echo $ja3
+```
+
+### 8.7 The legacy pair under the same serving (lowest priority)
+
+Never concurrent with the same run's arm job; each waits for it:
+
+```
+LEG=""; for u in tech18 mag7 balanced15 sp30 diversified40 volatile25; do LEG+="${u}:autogov ${u}:remo "; done
+ROOT_DIR=$W OUT_ROOT=$CAL RUN_LABEL=run1 LABEL_SEED=0 PREFIX_CACHING=off VLLM_PORT=auto LOG_REQUESTS=1 ONLY="$LEG" sbatch --dependency=afterany:${ja1%%;*} run_run1_refresh.sh
+ROOT_DIR=$W OUT_ROOT=$CAL RUN_LABEL=run2 LABEL_SEED=2 PREFIX_CACHING=off VLLM_PORT=auto LOG_REQUESTS=1 ONLY="$LEG" sbatch --dependency=afterany:${ja2%%;*} run_run1_refresh.sh
+ROOT_DIR=$W OUT_ROOT=$CAL RUN_LABEL=run3 LABEL_SEED=3 PREFIX_CACHING=off VLLM_PORT=auto LOG_REQUESTS=1 ONLY="$LEG" sbatch --dependency=afterany:${ja3%%;*} run_run1_refresh.sh
+```
+
+### 8.8 Watching, failures and the cut order
+
+```
+squeue -u $USER -o "%.10i %.20j %.8T %R"
+```
+
+- A calibration that ends with exit 1, 3 or 4 leaves the arm jobs PENDING
+  with reason `DependencyNeverSatisfied`: `scancel` each of them
+  (`scancel $ja1 $ja2 $ja3` and the legacy jobs). After a fix or a resume
+  (8.5), submit the arms again against the new calibration job id.
+- An arm job that hits the time limit resumes when its line is submitted
+  again with the same variables (finished cells are skipped).
+- Cut order if time runs out (registered): 1. drop the legacy pair (8.7) and
+  use campaign_2024's REMO/AUTOGOV as the reference, labelled with the serving
+  difference; 2. drop REMO-cal run3; 3. drop REMO-cal entirely. Never drop the
+  calibration or AUTOGOV-cal in any of the three runs. To drop REMO-cal from a
+  run, submit that run with `CELLS` built from `${u}:autogov_cal` only.
+
+### 8.9 After every arm has finished
+
+```
+cd $W
+python -m research.stage1.analyze_cal --root $CAL --reference $M/campaign_2024
+```
+
+It writes `$CAL/cal_analysis.md` and `.json` (exploratory, reported whatever
+it shows). Send back, through the second clone of section 6 (never commit in
+`$M` or `$W`):
+
+```
+cd ~/trading-harness-reports
+git pull --ff-only origin claude/adoring-thompson-rqygpz
+D=research/results/cal_2024
+mkdir -p $D
+cp $M/critic_cal_check/check.json $D/
+cp $M/critic_cal_2024/critic_cal/tau.json $M/critic_cal_2024/critic_cal/calibration.md $M/critic_cal_2024/critic_cal/manifest.json $D/
+cp $M/critic_cal_2024/RUN_CONFIG $M/critic_cal_2024/COMMIT $D/
+cp $CAL/cal_analysis.md $CAL/cal_analysis.json $D/
+cp $M/audit_critic_2024.md $D/
+du -sh $D
+git add -f $D
+git commit -m "AUTOGOV-cal / REMO-cal reports on 2024"
+git push origin claude/adoring-thompson-rqygpz
+```
+
+Skip a `cp` whose file does not exist (for example `audit_critic_2024.md`),
+and say which ones were missing.

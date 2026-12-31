@@ -4,22 +4,32 @@ Runs the self-improvement structures against engine_monthly.py — your
 calendar-month rebalance, no warmup, equal-weight start, 15bps fees,
 $1M default capital).
 
-The Solver here uses prompt_style="monthly": its system prompt is
-byte-for-byte the same as your pasted DECISION_FUNCTION (same wording,
-same Rules, same "ReAct format" header, same invalid-allocation nudge
-text) — see agents.py's Solver._build_prompt(). Both `get_market_screener`
-and `get_portfolio_status` are available by default, matching every
-version of your script (they always exposed both tools).
+The Solver here uses prompt_style="monthly": its system prompt has the
+same wording as your pasted DECISION_FUNCTION (same Rules, same "ReAct
+format" header, same invalid-allocation nudge text; the tool order and the
+portfolio-status format differ) — see agents.py's Solver._build_prompt().
+Both `get_market_screener` and `get_portfolio_status` are available by
+default, matching every version of your script (they always exposed both tools).
 
 Systems (paper name -> --systems value):
-  HARNESS          baseline
+  BASE             baseline        (this Solver + the ConvictionHarness; the paper's HARNESS
+                                    row is ReAct/yesharnessgpt.py, not this system)
   HARNESS+DEBATER  intra
   HARNESS+MEMORY   memory_only
   DUAL             dual            (fixed ReMo as originally run)
-  REMO             remo            (faithful ReMo Algorithm 1: store only admitted tasks)
-  AUTOGOV          autogov         (faithful AutoGovern Algorithm 2, the peer's method)
+  REMO             remo            (ReMo Algorithm 1 for the critic's lessons: stored only for
+                                    admitted tasks; the monthly Reflector's lessons are stored
+                                    every month, admitted or not)
+  AUTOGOV          autogov         (AutoGovern Algorithm 2, the peer's method, for the critic's
+                                    lessons; the Reflector's lessons are stored in every month
+                                    that is not frozen, outside admission and g_sto)
   ADAP             adap_v2         (AutoGovern + outcome grounding; see governance.py)
   DEBATER+STOP     debater_stop    (ADAP's stops without memory)
+  REMO-CAL         remo_cal        (opt-in: REMO's preset with the calibrated rubric critic,
+                                    ace_harness/critic_cal.py; needs --critic_tau_file)
+  AUTOGOV-CAL      autogov_cal     (opt-in: AUTOGOV with the calibrated rubric critic and the
+                                    peer's MemoryCheck/Probe demand, preset autogov_cal;
+                                    needs --critic_tau_file)
 
 Every run writes <stem>_tokens.json, <stem>_manifest.json and
 <stem>_decisions.jsonl next to <stem>_results.json (see accounting.py).
@@ -64,8 +74,14 @@ DEFAULT_UNIVERSE = [
     "AMAT", "MU", "AMZN", "TSLA", "PEP", "COST", "HON", "GOOGL", "META", "NFLX",
 ]
 
-_MEMORY_SYSTEMS = ("inter", "dual", "memory_only", "dual_permanent", "adap_v2", "remo", "autogov")
-_V2_PRESETS = {"adap_v2": "v2", "debater_stop": "debater_stop", "remo": "remo", "autogov": "autogov"}
+_MEMORY_SYSTEMS = ("inter", "dual", "memory_only", "dual_permanent", "adap_v2", "remo", "autogov",
+                   "remo_cal", "autogov_cal")
+_V2_PRESETS = {"adap_v2": "v2", "debater_stop": "debater_stop", "remo": "remo", "autogov": "autogov",
+               "remo_cal": "remo", "autogov_cal": "autogov_cal"}
+# opt-in calibrated-critic systems (critic_cal.RubricCritic); tau only through --critic_tau_file
+_CAL_SYSTEMS = ("remo_cal", "autogov_cal")
+# --gov / --gov_tag ablations: the legacy v2 presets only (a cal system's governance is fixed)
+_GOV_SYSTEMS = tuple(s for s in _V2_PRESETS if s not in _CAL_SYSTEMS)
 _ROUND_SYSTEMS = ("intra", "dual", "dual_session", *_V2_PRESETS)
 # set through their own flags so tag, manifest and every system stay consistent
 _RESERVED_GOV_KEYS = {"use_risk_tuner": "--no_adaptive_risk", "debater_sizing_context": "--debater_sizing_context",
@@ -82,6 +98,46 @@ _RISK_HARNESS_CLASSES = {
 
 
 INFO_LAGS = (0, 1)
+
+
+def _critic_cal():
+    """critic_cal, imported only when a cal system runs (no legacy path loads it)."""
+    from ace_harness import critic_cal
+    return critic_cal
+
+
+def cal_arg_problems(critic_tau_file=None, gov_overrides=None, gov_tag=None, info_lag=0, init_memory=None,
+                     use_risk_harness=True, risk_harness_type="conviction", adaptive_risk=True,
+                     debater_sizing_context=False, include_screener_tool=True, truncate_context=False,
+                     fallback_mode="equal_weight", max_tokens=800):
+    """Why remo_cal / autogov_cal cannot run with these settings ([] if they can).
+    tau is calibrated at lag 0 on the campaign's Solver settings with the default
+    ConvictionHarness and the presets' own governance, so anything else is refused."""
+    out = []
+    if critic_tau_file is None:
+        out.append("--critic_tau_file is required for " + "/".join(_CAL_SYSTEMS)
+                   + "; research/stage1/calibrate_critic.py writes tau.json")
+    if gov_overrides or gov_tag:
+        out.append("--gov / --gov_tag are refused: the governance preset is fixed")
+    if info_lag != 0:
+        out.append(f"info_lag must be 0 (tau is calibrated at lag 0), got {info_lag!r}")
+    if init_memory:
+        out.append("--init_memory is refused: memory starts empty")
+    if not use_risk_harness or risk_harness_type != "conviction":
+        out.append("needs the default ConvictionHarness (--risk_harness_type conviction, no --no_risk_harness)")
+    if adaptive_risk:
+        out.append("needs --no_adaptive_risk (the critic describes the fixed default harness)")
+    if debater_sizing_context:
+        out.append("--debater_sizing_context is refused")
+    if not include_screener_tool:
+        out.append("--no_screener is refused")
+    if truncate_context:
+        out.append("--truncate_context is refused")
+    if fallback_mode != "equal_weight":
+        out.append(f"--fallback_mode must be equal_weight, got {fallback_mode!r}")
+    if max_tokens != 800:
+        out.append(f"--max_tokens must be 800 (the campaign's Solver budget), got {max_tokens!r}")
+    return out
 
 
 def build_universe(tickers, start, end, info_lag=0):
@@ -118,10 +174,28 @@ def run_system(system, tickers, start, end, output_dir, initial_capital=1_000_00
                 rebalance_days=20, max_rounds=3, use_risk_harness=True, risk_harness_type="conviction",
                 adaptive_risk=True, include_screener_tool=True, fallback_mode="equal_weight",
                 truncate_context=False, max_tokens=800, gov_overrides=None, gov_tag=None,
-                init_memory=None, debater_sizing_context=False, info_lag=0, log_requests=False):
+                init_memory=None, debater_sizing_context=False, info_lag=0, log_requests=False,
+                critic_tau_file=None):
+    """critic_tau_file: tau.json of the calibration job (research/stage1/calibrate_critic.py),
+    required by remo_cal / autogov_cal and refused by every other system."""
     run_args = dict(locals())
-    if gov_overrides and system not in _V2_PRESETS:
-        raise ValueError("--gov applies only to " + ", ".join(_V2_PRESETS))
+    if critic_tau_file is None:
+        run_args.pop("critic_tau_file")  # legacy manifests' args stay as they were
+    elif system not in _CAL_SYSTEMS:
+        raise ValueError("--critic_tau_file applies only to " + ", ".join(_CAL_SYSTEMS))
+    tau_info = None
+    if system in _CAL_SYSTEMS:
+        problems = cal_arg_problems(critic_tau_file=critic_tau_file, gov_overrides=gov_overrides, gov_tag=gov_tag,
+                                    info_lag=info_lag, init_memory=init_memory, use_risk_harness=use_risk_harness,
+                                    risk_harness_type=risk_harness_type, adaptive_risk=adaptive_risk,
+                                    debater_sizing_context=debater_sizing_context,
+                                    include_screener_tool=include_screener_tool, truncate_context=truncate_context,
+                                    fallback_mode=fallback_mode, max_tokens=max_tokens)
+        if problems:
+            raise ValueError(f"{system}: " + "; ".join(problems))
+        tau_info = _critic_cal().load_tau(critic_tau_file, max_rounds=max_rounds)  # ValueError(reason) if invalid
+    if gov_overrides and system not in _GOV_SYSTEMS:
+        raise ValueError("--gov applies only to " + ", ".join(_GOV_SYSTEMS))
     reserved = sorted(set(gov_overrides or {}) & set(_RESERVED_GOV_KEYS))
     if reserved:
         raise ValueError(f"set {reserved} with " + ", ".join(_RESERVED_GOV_KEYS[k] for k in reserved) + ", not --gov")
@@ -159,6 +233,18 @@ def run_system(system, tickers, start, end, output_dir, initial_capital=1_000_00
     risk_tuner = RiskTuner() if is_adaptive else None
     extra = {"tag": tag, "risk_tuner": is_adaptive, "debater_sizing_context": debater_sizing_context,
              "info_lag": info_lag}
+    if tau_info is not None:  # the calibrated critic replaces the legacy Debater (reviews only)
+        cc = _critic_cal()
+        debater = cc.RubricCritic(risk_harness, tau=tau_info["tau"], max_rounds=max_rounds)
+        accept_rate = tau_info.get("accept_rate_at_tau")
+        extra["critic"] = {
+            "kind": "rubric_cal", "version": cc.RUBRIC_VERSION, "template_sha256": tau_info["template_sha256"],
+            "tau": tau_info["tau"], "tau_rule": tau_info["tau_rule"], "tau_file": tau_info["tau_file"],
+            "tau_file_sha256": tau_info["tau_file_sha256"], "max_tokens": cc.RUBRIC_MAX_TOKENS,
+            "calibration": {"n_parsed": tau_info.get("n_parsed"), "parse_rate": tau_info.get("parse_rate"),
+                            "accept_rate_at_tau": accept_rate.get("parsed") if isinstance(accept_rate, dict)
+                            else None}}
+        extra["output_budgets"] = dict(accounting._output_budgets(run_args), debater=cc.RUBRIC_MAX_TOKENS)
 
     def memory_for_run():
         memory, info = accounting.prepare_memory(memory_path, init_from=init_memory,
@@ -223,6 +309,8 @@ def run_system(system, tickers, start, end, output_dir, initial_capital=1_000_00
             evidence=evidence, evidence_path=paths["evidence"],
             risk_harness=risk_harness, risk_tuner=risk_tuner, risk_params_path=risk_params_path,
         )
+        if tau_info is not None:  # hands the critic each task's date and drifted holdings
+            decision_fn = _critic_cal().with_task_context(decision_fn, debater)
 
     else:
         raise ValueError(f"Unknown system: {system}")
@@ -283,13 +371,35 @@ def main():
     parser.add_argument("--log_requests", action="store_true",
                          help="write <stem>_requests.jsonl with one line per LLM request (hashes of the request "
                               "and reply; ACE_REQUEST_LOG_FULL=1 also stores messages and replies)")
+    parser.add_argument("--critic_tau_file", metavar="PATH", default=None,
+                         help="tau.json written by research/stage1/calibrate_critic.py; required by remo_cal and "
+                              "autogov_cal (validated before anything runs) and passed to those systems only")
     args = parser.parse_args()
+
+    cal = [s for s in args.systems if s in _CAL_SYSTEMS]
+    if cal and not args.critic_tau_file:
+        parser.error(f"{', '.join(cal)} needs --critic_tau_file (tau.json from research/stage1/calibrate_critic.py)")
+    if args.critic_tau_file and not cal:
+        parser.error("--critic_tau_file applies only to " + ", ".join(_CAL_SYSTEMS))
+    if cal:
+        problems = cal_arg_problems(
+            critic_tau_file=args.critic_tau_file, gov_overrides=args.gov, gov_tag=args.gov_tag,
+            info_lag=args.info_lag, init_memory=args.init_memory, use_risk_harness=not args.no_risk_harness,
+            risk_harness_type=args.risk_harness_type, adaptive_risk=not args.no_adaptive_risk,
+            debater_sizing_context=args.debater_sizing_context, include_screener_tool=not args.no_screener,
+            truncate_context=args.truncate_context, fallback_mode=args.fallback_mode, max_tokens=args.max_tokens)
+        if problems:
+            parser.error(f"{', '.join(cal)}: " + "; ".join(problems))
+        try:
+            _critic_cal().load_tau(args.critic_tau_file, max_rounds=args.max_rounds)
+        except ValueError as exc:
+            parser.error(f"--critic_tau_file {args.critic_tau_file}: {exc}")
 
     overrides = dict(governance.parse_override(o) for o in args.gov)
     if overrides and not args.gov_tag:
         parser.error("--gov requires --gov_tag")
-    if overrides and any(s not in _V2_PRESETS for s in args.systems):
-        parser.error("--gov applies only to " + ", ".join(_V2_PRESETS))
+    if overrides and any(s not in _GOV_SYSTEMS for s in args.systems):
+        parser.error("--gov applies only to " + ", ".join(_GOV_SYSTEMS))
     reserved = sorted(set(overrides) & set(_RESERVED_GOV_KEYS))
     if reserved:
         parser.error(f"set {reserved} with " + ", ".join(_RESERVED_GOV_KEYS[k] for k in reserved) + ", not --gov")
@@ -305,6 +415,7 @@ def main():
             gov_overrides=overrides, gov_tag=args.gov_tag, init_memory=args.init_memory,
             debater_sizing_context=args.debater_sizing_context, info_lag=args.info_lag,
             log_requests=args.log_requests,
+            **({"critic_tau_file": args.critic_tau_file} if system in _CAL_SYSTEMS else {}),
         )
 
 
