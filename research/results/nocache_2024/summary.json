@@ -1,0 +1,193 @@
+{
+ "systems": {
+  "HARNESS+DEBATER": {
+   "mean_total_return_pct": 49.77,
+   "sd_of_run_means_pp": 2.7,
+   "median_within_universe_run_sd_pp": 6.21,
+   "mean_sharpe": 1.74,
+   "mean_ann_vol_pct": 25.04,
+   "mean_total_tokens_k": 263.5,
+   "mean_llm_calls": 130.0,
+   "per_universe_mean_return_pct": {
+    "tech18": 47.99,
+    "mag7": 69.92,
+    "balanced15": 43.88,
+    "sp30": 39.65,
+    "diversified40": 40.17,
+    "volatile25": 57.04
+   },
+   "per_universe_mean_tokens_k": {
+    "tech18": 231.2,
+    "mag7": 141.3,
+    "balanced15": 206.3,
+    "sp30": 326.4,
+    "diversified40": 390.1,
+    "volatile25": 285.6
+   }
+  },
+  "DEBATER+STOP": {
+   "mean_total_return_pct": 49.77,
+   "sd_of_run_means_pp": 2.7,
+   "median_within_universe_run_sd_pp": 6.21,
+   "mean_sharpe": 1.74,
+   "mean_ann_vol_pct": 25.04,
+   "mean_total_tokens_k": 221.2,
+   "mean_llm_calls": 118.8,
+   "per_universe_mean_return_pct": {
+    "tech18": 47.99,
+    "mag7": 69.92,
+    "balanced15": 43.88,
+    "sp30": 39.65,
+    "diversified40": 40.17,
+    "volatile25": 57.04
+   },
+   "per_universe_mean_tokens_k": {
+    "tech18": 194.3,
+    "mag7": 117.4,
+    "balanced15": 170.7,
+    "sp30": 275.3,
+    "diversified40": 329.2,
+    "volatile25": 240.7
+   }
+  },
+  "DUAL": {
+   "mean_total_return_pct": 45.19,
+   "sd_of_run_means_pp": 1.93,
+   "median_within_universe_run_sd_pp": 7.97,
+   "mean_sharpe": 1.58,
+   "mean_ann_vol_pct": 24.95,
+   "mean_total_tokens_k": 382.5,
+   "mean_llm_calls": 161.3,
+   "per_universe_mean_return_pct": {
+    "tech18": 40.58,
+    "mag7": 66.59,
+    "balanced15": 35.87,
+    "sp30": 36.27,
+    "diversified40": 27.57,
+    "volatile25": 64.23
+   },
+   "per_universe_mean_tokens_k": {
+    "tech18": 334.8,
+    "mag7": 251.9,
+    "balanced15": 311.4,
+    "sp30": 471.1,
+    "diversified40": 529.1,
+    "volatile25": 396.9
+   }
+  },
+  "ADAP": {
+   "mean_total_return_pct": 50.89,
+   "sd_of_run_means_pp": 1.64,
+   "median_within_universe_run_sd_pp": 6.15,
+   "mean_sharpe": 1.76,
+   "mean_ann_vol_pct": 24.97,
+   "mean_total_tokens_k": 287.9,
+   "mean_llm_calls": 139.5,
+   "per_universe_mean_return_pct": {
+    "tech18": 48.68,
+    "mag7": 73.65,
+    "balanced15": 45.77,
+    "sp30": 49.52,
+    "diversified40": 34.36,
+    "volatile25": 53.37
+   },
+   "per_universe_mean_tokens_k": {
+    "tech18": 251.7,
+    "mag7": 163.8,
+    "balanced15": 229.1,
+    "sp30": 354.5,
+    "diversified40": 422.8,
+    "volatile25": 305.5
+   }
+  }
+ },
+ "pairs": {
+  "DEBATER+STOP - HARNESS+DEBATER": {
+   "mean_return_diff_pp": 0.0,
+   "sd_pp": 0.0,
+   "normal_95_interval_pp": [
+    0.0,
+    0.0
+   ],
+   "cells_higher": 0,
+   "cells_lower": 0,
+   "cells_equal": 18,
+   "cells_identical_metrics": 18,
+   "token_saving_pct": 16.0,
+   "token_saving_range_pct": [
+    14.9,
+    19.1
+   ],
+   "cells_fewer_tokens": 18,
+   "sharpe_diff": 0.0
+  },
+  "ADAP - DUAL": {
+   "mean_return_diff_pp": 5.71,
+   "sd_pp": 12.84,
+   "normal_95_interval_pp": [
+    -0.22,
+    11.64
+   ],
+   "cells_higher": 13,
+   "cells_lower": 5,
+   "cells_equal": 0,
+   "cells_identical_metrics": 0,
+   "token_saving_pct": 24.7,
+   "token_saving_range_pct": [
+    13.1,
+    35.7
+   ],
+   "cells_fewer_tokens": 18,
+   "sharpe_diff": 0.18
+  },
+  "DUAL - HARNESS+DEBATER": {
+   "mean_return_diff_pp": -4.59,
+   "sd_pp": 10.95,
+   "normal_95_interval_pp": [
+    -9.65,
+    0.47
+   ],
+   "cells_higher": 7,
+   "cells_lower": 11,
+   "cells_equal": 0,
+   "cells_identical_metrics": 0,
+   "token_saving_pct": -45.2,
+   "token_saving_range_pct": [
+    -84.5,
+    -27.5
+   ],
+   "cells_fewer_tokens": 0,
+   "sharpe_diff": -0.15
+  },
+  "ADAP - DEBATER+STOP": {
+   "mean_return_diff_pp": 1.12,
+   "sd_pp": 8.0,
+   "normal_95_interval_pp": [
+    -2.58,
+    4.81
+   ],
+   "cells_higher": 11,
+   "cells_lower": 4,
+   "cells_equal": 3,
+   "cells_identical_metrics": 3,
+   "token_saving_pct": -30.1,
+   "token_saving_range_pct": [
+    -42.4,
+    -24.4
+   ],
+   "cells_fewer_tokens": 0,
+   "sharpe_diff": 0.02
+  }
+ },
+ "adap_equals_debater_stop_cells": [
+  "tech18 run1",
+  "mag7 run3",
+  "diversified40 run3"
+ ],
+ "campaign_prefix_caching_on_mean_return_pct": {
+  "HARNESS+DEBATER": 52.8,
+  "DEBATER+STOP": 47.89,
+  "DUAL": 45.14,
+  "ADAP": 47.69
+ }
+}
